@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Office floating toolbar",
+    "description": "A draggable orb in the right Sidebar that expands into a vertical tool column: zoom, fit width, find, clipboard history, an inline dictionary popover beside the selected word, plus convert to PDF, export pages, extract text and split/merge PDFs. Everything acts on the preview already open in the Sidebar and stays usable in fullscreen.",
+    "detail": "docs/DETAIL.md"
+  }
+}

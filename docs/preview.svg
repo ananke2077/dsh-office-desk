@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300" role="img" aria-label="Office floating toolbar preview">
+  <rect x="18" y="16" width="604" height="268" rx="18" fill="#F5F7FC"/>
+  <rect x="18" y="16" width="604" height="268" rx="18" fill="none" stroke="#DCE4F4" stroke-width="2"/>
+
+  <!-- document preview -->
+  <rect x="48" y="40" width="440" height="220" rx="14" fill="#FFFFFF"/>
+  <rect x="48" y="40" width="440" height="36" rx="14" fill="#EEF3FE"/>
+  <rect x="48" y="64" width="440" height="12" fill="#EEF3FE"/>
+  <circle cx="68" cy="58" r="7" fill="#D7E3FF"/>
+  <rect x="84" y="54" width="120" height="8" rx="4" fill="#C9D7F1"/>
+  <rect x="438" y="52" width="36" height="12" rx="6" fill="#3B6FE0" opacity="0.18"/>
+
+  <rect x="96" y="94" width="300" height="144" rx="4" fill="#FFFFFF" stroke="#E2E8F4" stroke-width="2"/>
+  <rect x="120" y="114" width="132" height="9" rx="4.5" fill="#3B6FE0"/>
+  <rect x="120" y="136" width="238" height="6" rx="3" fill="#D9E2F2"/>
+  <rect x="120" y="150" width="220" height="6" rx="3" fill="#D9E2F2"/>
+  <rect x="120" y="164" width="238" height="6" rx="3" fill="#D9E2F2"/>
+  <rect x="120" y="178" width="176" height="6" rx="3" fill="#D9E2F2"/>
+  <rect x="120" y="198" width="96" height="26" rx="6" fill="#EEF3FE"/>
+  <path d="M132 214l12-12 9 9 7-6 9 9" stroke="#9CB6EA" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- animated column, bottom to top -->
+  <g>
+    <rect x="522" y="78" width="54" height="158" rx="27" fill="#FFFFFF" stroke="#DCE4F4" stroke-width="2"/>
+    <circle cx="549" cy="96" r="4" fill="#C6D4EC"/>
+    <circle cx="549" cy="108" r="4" fill="#C6D4EC"/>
+    <circle cx="549" cy="126" r="13" fill="#EEF3FE" stroke="#C9D7F1" stroke-width="2"/>
+    <path d="M545 126h8M549 122v8" stroke="#3B6FE0" stroke-width="2.2" stroke-linecap="round"/>
+    <circle cx="549" cy="158" r="13" fill="#EEF3FE" stroke="#C9D7F1" stroke-width="2"/>
+    <path d="M545 158h8" stroke="#3B6FE0" stroke-width="2.2" stroke-linecap="round"/>
+    <circle cx="549" cy="190" r="13" fill="#EEF3FE" stroke="#C9D7F1" stroke-width="2"/>
+    <path d="M543 190h12M546 186l-3 4 3 4M552 186l3 4-3 4" stroke="#3B6FE0" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="549" cy="222" r="13" fill="#EEF3FE" stroke="#C9D7F1" stroke-width="2"/>
+    <circle cx="548" cy="221" r="3.4" fill="none" stroke="#3B6FE0" stroke-width="1.8"/>
+    <path d="M550.5 223.5l3 3" stroke="#3B6FE0" stroke-width="1.8" stroke-linecap="round"/>
+  </g>
+
+  <!-- orb -->
+  <circle cx="549" cy="258" r="26" fill="#1F2329"/>
+  <circle cx="549" cy="258" r="26" fill="none" stroke="#0F1115" stroke-width="2"/>
+  <path d="M540 248h12l5 5v12a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2v-15a2 2 0 0 1 2-2z" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/>
+  <path d="M552 248v5h5" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/>
+  <path d="M543 258h7M543 262h9M543 266h5" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round"/>
+  <circle cx="565" cy="250" r="5" fill="#8EF0C0" stroke="#3B6FE0" stroke-width="2"/>
+
+  <!-- motion arcs -->
+  <path d="M516 116c-14 22-14 68 0 92" fill="none" stroke="#9CB6EA" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="6 8"/>
+  <path d="M508 132l4 10-10 4" fill="none" stroke="#9CB6EA" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M508 192l-4 10 10 4" fill="none" stroke="#9CB6EA" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- floating tooltip -->
+  <rect x="390" y="116" width="96" height="26" rx="13" fill="#1F2329"/>
+  <rect x="404" y="126" width="52" height="6" rx="3" fill="#FFFFFF" opacity="0.8"/>
+</svg>

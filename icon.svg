@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Office sidebar">
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="#3B6FE0"/>
+  <path d="M20 12h15.5L45 21.5V46a4 4 0 0 1-4 4H20a4 4 0 0 1-4-4V16a4 4 0 0 1 4-4z" fill="#FFFFFF" opacity="0.96"/>
+  <path d="M35.5 12v9.5H45" fill="#D7E3FF"/>
+  <g stroke="#AFC4F2" stroke-width="2.2" stroke-linecap="round">
+    <path d="M23 29h12"/>
+    <path d="M23 34h9"/>
+    <path d="M23 39h6"/>
+  </g>
+  <circle cx="41.5" cy="40" r="10" fill="#FFFFFF" opacity="0.97"/>
+  <g stroke="#3B6FE0" stroke-width="3" stroke-linecap="round">
+    <path d="M37 40h9"/>
+    <path d="M41.5 35.5v9"/>
+  </g>
+  <path d="M48.5 47l5.5 5.5" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+</svg>

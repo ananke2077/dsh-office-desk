@@ -1,0 +1,6 @@
+# Bundle patch: mount the Office sidebar as one Cordis plugin instance.
+# The Host half loads index.js from package.json "main"; the browser half is
+# declared by dsh.client and served from dist/client.js.
+- insert:
+    - id: office-desk
+      name: 'dsh-office-desk'
