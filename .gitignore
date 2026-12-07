@@ -1,0 +1,14 @@
+# dependencies
+node_modules/
+
+# npm credentials
+.npmrc
+
+# build artifacts: published to npm / GitHub Releases, not committed
+*.tgz
+
+# local tool output
+office-desk-out/
+
+# logs
+*.log
