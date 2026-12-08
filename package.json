@@ -1,5 +1,5 @@
 {
-  "name": "dsh-office-desk",
+  "name": "@ananke2077/dsh-office-desk",
   "version": "0.2.2",
   "description": "A draggable floating Office toolbar for the DeepSeek Harness right Sidebar: zoom, find, clipboard history, an inline dictionary popover and Word/PDF tools that act on the preview already open, including in fullscreen.",
   "license": "MIT",

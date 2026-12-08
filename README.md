@@ -43,17 +43,17 @@ DeepSeek Harness 右侧栏的悬浮工具栏。一个可拖动的悬浮球，点
 
 ### 插件页（推荐，桌面版和网页版都适用）
 
-1. DSH → **插件** → **添加插件** → 搜 `dsh-office-desk` → **安装** → **立即启用**。
+1. DSH → **插件** → **添加插件** → 搜 `@ananke2077/dsh-office-desk` → **安装** → **立即启用**。
 2. 重启 DSH（替换已安装版本时必须重启才会加载新的浏览器代码）。
 3. 到有会话的对话页，会出现悬浮球；按住拖动到你顺手的位置。
 
 网页版命令行：
 
 ```sh
-dsh plugin --profile web add dsh-office-desk
+dsh plugin --profile web add @ananke2077/dsh-office-desk
 ```
 
-离线安装：插件页 → 添加插件 → 选择本地 `dsh-office-desk-0.2.2.tgz` → 立即启用 → 重启。
+离线安装：插件页 → 添加插件 → 选择本地 tgz（`ananke2077-dsh-office-desk-0.2.2.tgz`）→ 立即启用 → 重启。
 
 ### 从源码构建（开发者）
 
