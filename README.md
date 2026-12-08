@@ -53,7 +53,7 @@ DeepSeek Harness 右侧栏的悬浮工具栏。一个可拖动的悬浮球，点
 dsh plugin --profile web add @ananke2077/dsh-office-desk
 ```
 
-离线安装：插件页 → 添加插件 → 选择本地 tgz（`ananke2077-dsh-office-desk-0.2.2.tgz`）→ 立即启用 → 重启。
+离线安装：插件页 → 添加插件 → 选择本地 tgz（`ananke2077-dsh-office-desk-0.2.3.tgz`）→ 立即启用 → 重启。
 
 ### 从源码构建（开发者）
 

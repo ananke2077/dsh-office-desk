@@ -3,4 +3,4 @@
 # declared by dsh.client and served from dist/client.js.
 - insert:
     - id: office-desk
-      name: 'dsh-office-desk'
+      name: '@ananke2077/dsh-office-desk'
