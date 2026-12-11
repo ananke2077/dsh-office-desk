@@ -42,6 +42,11 @@ DeepSeek Harness 右侧栏的悬浮工具栏。一个可拖动的悬浮球，点
 
 ## 演示
 
+![右侧栏悬浮工具栏：查找、剪贴板与 Office 工具](demo/demo.gif)
+
+- 工具列与缩放：`demo/screenshot-1.png`
+- 查找命中并高亮：`demo/screenshot-2.png`
+- 超级剪贴板：`demo/screenshot-3.png`
 - 示例文档：[`demo/office-desk-demo.pdf`](demo/office-desk-demo.pdf)。在右侧栏打开它，第一页有 5 步演示指引：适应宽度、缩放、查找 `office-desk`、选中英文词查词典、转 PDF。
 
 ## 安装
