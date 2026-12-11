@@ -1,6 +1,6 @@
 {
   "name": "@ananke2077/dsh-office-desk",
-  "version": "0.2.3",
+  "version": "0.2.7",
   "description": "A draggable floating Office toolbar for the DeepSeek Harness right Sidebar: zoom, find, clipboard history, an inline dictionary popover and Word/PDF tools that act on the preview already open, including in fullscreen.",
   "license": "MIT",
   "author": "ananke2077 (https://github.com/ananke2077)",
@@ -62,7 +62,6 @@
   "scripts": {
     "build": "node scripts/build-client.mjs",
     "test": "node test/run-all.mjs",
-    "check": "node scripts/build-client.mjs",
-    "prepack": "node scripts/build-client.mjs"
+    "check": "node scripts/build-client.mjs"
   }
 }
