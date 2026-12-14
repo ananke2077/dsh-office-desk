@@ -1,7 +1,7 @@
 {
   "name": "@ananke2077/dsh-office-desk",
-  "version": "0.2.7",
-  "description": "A draggable floating Office toolbar for the DeepSeek Harness right Sidebar: zoom, find, clipboard history, an inline dictionary popover and Word/PDF tools that act on the preview already open, including in fullscreen.",
+  "version": "0.3.2",
+  "description": "A draggable floating Office toolbar for the DeepSeek Harness right Sidebar: all-file preview tools, main-conversation dictionary/clipboard, an editable Ask DeepSeek dialog with the full model library, per-feature model/reasoning selection, selectable pending files with drag selection, sortable archives, deletable category folders and long-press original names.",
   "license": "MIT",
   "author": "ananke2077 (https://github.com/ananke2077)",
   "homepage": "https://github.com/ananke2077/dsh-office-desk#readme",
@@ -44,7 +44,11 @@
     "office",
     "pdf",
     "word",
-    "zoom"
+    "zoom",
+    "screenshot",
+    "dictionary",
+    "clipboard",
+    "session-files"
   ],
   "engines": {
     "node": "^22.19.0 || >=24.0.0",

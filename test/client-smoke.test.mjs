@@ -168,6 +168,16 @@ test('floating client bundle registers and renders the draggable Office overlay'
     state: { word: 'hello', x: 20, y: 20, loading: false, data: { phonetic: 'həˈloʊ', translations: ['你好'], examples: [] } },
     style: {}, onClose: noop, onRetry: noop,
   }))
+  renderNode(React.createElement(internals.CaptureOverlay, {
+    capture: { id: 'capture-1', width: 800, height: 600 }, onCancel: noop, onAsk: noop, onToast: noop,
+  }))
+  renderNode(React.createElement(internals.SessionFilesPanel, {
+    active: { sessionId: 's1', file: { sessionId: 's1', path: 'docs/a.md' } }, style: {}, onClose: noop, onToast: noop,
+  }))
+  renderNode(React.createElement(internals.AskDialog, {
+    draft: { id: 'ask-1', text: 'hello', image: null, imageUrl: '', fileName: 'a.md', question: '请解释' },
+    sessionId: 's1', onClose: noop, onToast: noop,
+  }))
 
   const other = overlays.filter(entry => entry.definition.id !== 'office-desk:floating')
   assert.equal(other.length, 0, 'no extra overlay or tab registration is expected')

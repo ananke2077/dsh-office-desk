@@ -16,7 +16,7 @@ const KIND = 'office-desk'
 const BASE = '/office-desk'
 const PREFS_KEY = 'dsh-office-desk:v1:prefs'
 const CLIP_KEY = 'dsh-office-desk:v1:clipboard'
-const CLIP_MAX = 50
+const CLIP_MAX = 100
 const CLIP_MAX_CHARS = 20000
 const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4]
 const DPI_BUCKETS = [96, 144, 192, 288]
@@ -217,9 +217,20 @@ function emitClips() {
   }
 }
 
+let clipPersistTimer = 0
 function persistClips() {
-  safeStorageSet(CLIP_KEY, clipItems)
+  if (clipPersistTimer) window.clearTimeout(clipPersistTimer)
+  clipPersistTimer = window.setTimeout(() => {
+    clipPersistTimer = 0
+    safeStorageSet(CLIP_KEY, clipItems)
+  }, 250)
 }
+window.addEventListener?.('pagehide', () => {
+  if (!clipPersistTimer) return
+  window.clearTimeout(clipPersistTimer)
+  clipPersistTimer = 0
+  safeStorageSet(CLIP_KEY, clipItems)
+})
 
 function getClips() {
   return clipItems.slice()
