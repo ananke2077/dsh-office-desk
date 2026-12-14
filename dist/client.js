@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: "dsh-office-desk",
+  id: "@ananke2077/dsh-office-desk",
   factory: (require) => {
     const module = { exports: {} };
     const exports = module.exports;
@@ -22,7 +22,7 @@ const KIND = 'office-desk'
 const BASE = '/office-desk'
 const PREFS_KEY = 'dsh-office-desk:v1:prefs'
 const CLIP_KEY = 'dsh-office-desk:v1:clipboard'
-const CLIP_MAX = 50
+const CLIP_MAX = 100
 const CLIP_MAX_CHARS = 20000
 const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4]
 const DPI_BUCKETS = [96, 144, 192, 288]
@@ -223,9 +223,20 @@ function emitClips() {
   }
 }
 
+let clipPersistTimer = 0
 function persistClips() {
-  safeStorageSet(CLIP_KEY, clipItems)
+  if (clipPersistTimer) window.clearTimeout(clipPersistTimer)
+  clipPersistTimer = window.setTimeout(() => {
+    clipPersistTimer = 0
+    safeStorageSet(CLIP_KEY, clipItems)
+  }, 250)
 }
+window.addEventListener?.('pagehide', () => {
+  if (!clipPersistTimer) return
+  window.clearTimeout(clipPersistTimer)
+  clipPersistTimer = 0
+  safeStorageSet(CLIP_KEY, clipItems)
+})
 
 function getClips() {
   return clipItems.slice()
@@ -431,6 +442,94 @@ function openDictionary(text) {
 }
 
 
+// ---- src/search.js ----
+// Search across the rendered preview DOM, including the PDF text layer.
+//
+// Kept free of `import`/`export` so the build script can concatenate it into the
+// browser bundle factory; tests evaluate this file inside a Function with a
+// stubbed DOM.
+//
+// PDF text layers split one visual line into many spans (and sometimes a word
+// into several nodes) and are usually transparent / aria-hidden, so we ignore
+// the generic chrome filters there and map matches back across nodes.
+
+let lastFlatText = ''
+let lastSeenText = 0
+
+function flattenTextNodes(roots) {
+  const list = Array.isArray(roots) ? roots : [roots]
+  const segments = []
+  let flat = ''
+  let seen = 0
+  const blocked = 'script, style, noscript, [aria-hidden="true"], [data-files-navigator-row], [data-sidebar-files], [data-files-navigator], [data-document-zoom-controls], [data-textpreview-path], [role="tablist"], [role="status"], button, input, select, textarea'
+  const layerSelector = '[data-pdf-text]'
+  const visit = (element) => {
+    for (const child of element.childNodes || []) {
+      if (child.nodeType === 3) {
+        seen += 1
+        const value = child.nodeValue
+        if (!value || !value.trim()) continue
+        const parent = child.parentElement
+        if (!parent) continue
+        const inPdfLayer = typeof parent.closest === 'function' && Boolean(parent.closest(layerSelector))
+        if (!inPdfLayer) {
+          if (parent.closest(blocked)) continue
+          if (parent.getClientRects().length === 0) continue
+        }
+        const text = value.replace(/\u00a0/g, ' ')
+        segments.push({ node: child, start: flat.length, length: text.length })
+        flat += text
+      } else if (child.nodeType === 1) {
+        visit(child)
+      }
+    }
+  }
+  for (const root of list) visit(root)
+  return { flat, segments, seen }
+}
+
+function segmentAt(segments, offset) {
+  let low = 0
+  let high = segments.length - 1
+  while (low <= high) {
+    const mid = (low + high) >> 1
+    const seg = segments[mid]
+    if (offset < seg.start) high = mid - 1
+    else if (offset >= seg.start + seg.length) low = mid + 1
+    else return seg
+  }
+  return null
+}
+
+function searchRanges(roots, query) {
+  const needle = String(query || '').replace(/\s+/g, ' ').trim().toLowerCase()
+  if (!roots || !needle) return []
+  const { flat, segments, seen } = flattenTextNodes(roots)
+  lastFlatText = flat
+  lastSeenText = seen
+  if (!segments.length) return []
+  const haystack = flat.toLowerCase()
+  const ranges = []
+  let from = 0
+  while (ranges.length < 400) {
+    const at = haystack.indexOf(needle, from)
+    if (at === -1) break
+    const startSeg = segmentAt(segments, at)
+    const endSeg = segmentAt(segments, at + needle.length - 1)
+    if (startSeg && endSeg) {
+      try {
+        const range = document.createRange()
+        range.setStart(startSeg.node, Math.min(at - startSeg.start, startSeg.length - 1))
+        range.setEnd(endSeg.node, Math.min(at + needle.length - endSeg.start, endSeg.length))
+        ranges.push(range)
+      } catch { /* ignore malformed mapping */ }
+    }
+    from = at + Math.max(1, needle.length)
+  }
+  return ranges
+}
+
+
 // ---- src/floating.js ----
 // ============================================================================
 // Floating Office toolbar for the existing right Sidebar preview.
@@ -449,6 +548,60 @@ const ODF_GAP = 8
 const ODF_TEXT_MIN = 0.5
 const ODF_TEXT_MAX = 2.5
 const ODF_TEXT_STEP = 0.25
+const ODF_SELECTION_HOST = '[data-rightbar-col], [data-sidebar-right-session], [data-sidebar-right-tab], [data-conversation], [data-conversation-scroll], [data-chat], [data-chat-scroll], [data-message-id], [data-message-list], [role="log"], main, .conversation, .chat-scroll, [data-dsh-app], #root, #app, .odf-layer, .odf-panel'
+const ODF_EDITABLE = 'input, textarea, select, [contenteditable="true"], [role="textbox"]'
+const ODF_INPUT_MAX = 12_000
+const ODF_ASK_TEXT_DEFAULT = '请解释下面这段选中内容的含义，用简明中文回答；如果有专业术语，请解释。'
+const ODF_ASK_IMAGE_DEFAULT = '请解释这张截图里选中区域的内容和含义，指出关键信息。'
+const ODF_ASK_MODEL_KEY = 'dsh-office-desk:v1:ask-model'
+
+function askModelKey(provider, model) {
+  return `${provider || ''}\u0000${model || ''}`
+}
+
+function readAskModelSelection() {
+  try {
+    const raw = window.localStorage.getItem(ODF_ASK_MODEL_KEY)
+    if (!raw) return null
+    const value = JSON.parse(raw)
+    if (value && typeof value.provider === 'string' && typeof value.model === 'string' && value.provider && value.model) {
+      return {
+        provider: value.provider,
+        model: value.model,
+        reasoningEffort: typeof value.reasoningEffort === 'string' ? value.reasoningEffort : undefined,
+      }
+    }
+  } catch { /* ignore corrupt local settings */ }
+  return null
+}
+
+function saveAskModelSelection(selection) {
+  if (!selection) return
+  try {
+    window.localStorage.setItem(ODF_ASK_MODEL_KEY, JSON.stringify({
+      provider: selection.provider,
+      model: selection.model,
+      reasoningEffort: typeof selection.reasoningEffort === 'string' ? selection.reasoningEffort : '',
+    }))
+  } catch { /* storage may be unavailable */ }
+}
+
+function askModelSupportsImage(model) {
+  return !Array.isArray(model?.inputModalities) || model.inputModalities.includes('image')
+}
+
+function pickAskModel(models, defaultModel, hasImage) {
+  const available = (models || []).filter(model => !hasImage || askModelSupportsImage(model))
+  const saved = readAskModelSelection()
+  return available.find(model => saved && model.provider === saved.provider && model.id === saved.model)
+    || available.find(model => defaultModel && model.provider === defaultModel.provider && model.id === defaultModel.model)
+    || available[0]
+    || null
+}
+
+function archiveRelKey(value) {
+  return String(value || '').replace(/\\/g, '/').replace(/^\.?\//, '').toLowerCase()
+}
 
 const ODF_CSS = String.raw`
 .odf-layer {
@@ -533,6 +686,8 @@ const ODF_CSS = String.raw`
 .odf-tool[data-accent="search"] { --odf-accent: color-mix(in srgb, #2f9e7a 70%, var(--odf-text)); }
 .odf-tool[data-accent="clip"] { --odf-accent: color-mix(in srgb, #c9862b 70%, var(--odf-text)); }
 .odf-tool[data-accent="tools"] { --odf-accent: color-mix(in srgb, #7a5bc4 70%, var(--odf-text)); }
+.odf-tool[data-accent="capture"] { --odf-accent: color-mix(in srgb, #c0547a 70%, var(--odf-text)); }
+.odf-tool[data-accent="files"] { --odf-accent: color-mix(in srgb, #3a8f8a 70%, var(--odf-text)); }
 .odf-tool:hover { color: var(--odf-accent, var(--odf-brand)); background: color-mix(in srgb, var(--odf-accent, var(--odf-brand)) 12%, transparent); border-color: color-mix(in srgb, var(--odf-accent, var(--odf-brand)) 24%, transparent); transform: scale(1.04); }
 .odf-tool:active { transform: scale(.94); }
 .odf-tool.active { color: var(--odf-accent, var(--odf-brand)); background: color-mix(in srgb, var(--odf-accent, var(--odf-brand)) 16%, transparent); border-color: color-mix(in srgb, var(--odf-accent, var(--odf-brand)) 30%, transparent); }
@@ -632,6 +787,7 @@ const ODF_CSS = String.raw`
 .odf-mini { width: 22px; height: 22px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--odf-muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
 .odf-mini:hover { background: var(--odf-hover); color: var(--odf-text); }
 .odf-mini:focus-visible { outline: 2px solid var(--odf-brand); }
+.odf-mini.odf-confirm { width: auto; padding: 0 6px; font: inherit; font-size: 10px; color: var(--odf-err); }
 .odf-pre {
   margin: 0; max-height: 48vh; overflow: auto; white-space: pre-wrap; word-break: break-word;
   font-family: ui-monospace, SFMono-Regular, Consolas, "Cascadia Mono", monospace;
@@ -664,12 +820,16 @@ const ODF_CSS = String.raw`
 .odf-toast.ok { border-left-color: var(--odf-ok); }
 @keyframes odf-toast-in { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
 .odf-toast .odf-grow { flex: 1; min-width: 0; word-break: break-word; }
+.odf-pillgroup {
+  position: fixed; z-index: 7; display: inline-flex; gap: 4px; pointer-events: auto;
+}
 .odf-pill {
-  position: fixed; z-index: 7; display: inline-flex; align-items: center; gap: 5px;
+  position: static; z-index: 7; display: inline-flex; align-items: center; gap: 5px;
   height: 28px; padding: 0 10px; border-radius: 14px; border: 1px solid var(--odf-line2);
   background: var(--odf-panel); color: var(--odf-text); font-size: 11.5px; cursor: pointer;
   box-shadow: 0 8px 22px rgba(15, 23, 42, .22); pointer-events: auto;
 }
+.odf-pill.ask { border-color: color-mix(in srgb, var(--odf-brand) 35%, var(--odf-line2)); color: var(--odf-brand); }
 .odf-pill:hover { border-color: var(--odf-brand); color: var(--odf-brand); }
 .odf-pill:focus-visible { outline: 2px solid var(--odf-brand); }
 .odf-ctx {
@@ -705,11 +865,101 @@ const ODF_CSS = String.raw`
 .odf-dict-text { flex: 1; min-width: 0; word-break: break-word; }
 .odf-dict-ex { margin-top: 7px; padding: 6px 8px; border-radius: 7px; background: var(--odf-hover); color: var(--odf-muted); font-size: 11px; line-height: 1.5; }
 .odf-dict-ex b { color: var(--odf-text); font-weight: 550; }
+.odf-dict-ex-zh { margin-top: 2px; color: var(--odf-muted); }
+.odf-dict-sec { margin-top: 9px; padding-top: 7px; border-top: 1px dashed var(--odf-line); }
+.odf-dict-sec-title { margin-bottom: 3px; font-size: 10.5px; font-weight: 600; color: var(--odf-muted); letter-spacing: .02em; }
+.odf-dict-links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.odf-dict-link { padding: 2px 8px; border-radius: 999px; border: 1px solid var(--odf-line); color: var(--odf-brand); font-size: 10.5px; text-decoration: none; }
+.odf-dict-link:hover { background: var(--odf-hover); }
 .odf-dict-foot { display: flex; justify-content: space-between; gap: 8px; padding: 6px 10px 7px 12px; border-top: 1px solid var(--odf-line); color: var(--odf-muted); font-size: 10.5px; }
 .odf-dict-foot button { border: 0; background: transparent; color: var(--odf-muted); font: inherit; cursor: pointer; padding: 0; }
 .odf-dict-foot button:hover { color: var(--odf-brand); }
 .odf-dict-error { color: var(--odf-err); padding: 8px 0; font-size: 11.5px; }
 .odf-dict-empty { color: var(--odf-muted); padding: 10px 0; font-size: 11.5px; }
+.odf-capture {
+  position: fixed; inset: 0; z-index: 12; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 12px; padding: 18px;
+  background: rgba(8, 11, 16, .72); pointer-events: auto;
+  animation: odf-capture-in .16s ease both;
+}
+@keyframes odf-capture-in { from { opacity: 0; } to { opacity: 1; } }
+.odf-capture-stage { position: relative; display: inline-block; max-width: 94vw; max-height: 82vh; user-select: none; touch-action: none; cursor: crosshair; }
+.odf-capture-stage img { display: block; max-width: 94vw; max-height: 82vh; border-radius: 8px; box-shadow: 0 20px 60px rgba(0,0,0,.5); pointer-events: none; }
+.odf-capture-mask { position: absolute; inset: 0; background: rgba(0,0,0,.12); border-radius: 8px; }
+.odf-capture-box { position: absolute; border: 1.5px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.5) inset; background: rgba(255,255,255,.1); pointer-events: none; }
+.odf-capture-bar { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border-radius: 11px; background: var(--odf-panel); border: 1px solid var(--odf-line2); box-shadow: 0 10px 30px rgba(0,0,0,.3); color: var(--odf-text); font-size: 11.5px; }
+.odf-capture-bar .odf-grow { flex: 1; min-width: 0; color: var(--odf-muted); }
+.odf-capture-hint { color: rgba(255,255,255,.82); font-size: 11.5px; text-align: center; }
+.odf-files-summary { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 11px; color: var(--odf-muted); }
+.odf-files-sort { display: flex; align-items: center; gap: 4px; margin: 2px 0 6px; }
+.odf-files-sort .odf-small { margin-right: 2px; color: var(--odf-muted); font-size: 10.5px; }
+.odf-sortbtn { height: 24px; padding: 0 8px; border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--odf-muted); font: inherit; font-size: 10.5px; cursor: pointer; }
+.odf-sortbtn:hover { background: var(--odf-hover); color: var(--odf-text); }
+.odf-sortbtn.on { background: var(--odf-panel2); border-color: var(--odf-line); color: var(--odf-text); font-weight: 600; }
+.odf-catbar { display: flex; align-items: center; gap: 4px; overflow-x: auto; padding: 1px 0 4px; margin-bottom: 3px; }
+.odf-catchip, .odf-catadd { flex: 0 0 auto; height: 23px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--odf-line); background: transparent; color: var(--odf-muted); font: inherit; font-size: 10.5px; cursor: pointer; white-space: nowrap; }
+.odf-catchip:hover, .odf-catadd:hover { background: var(--odf-hover); color: var(--odf-text); }
+.odf-catchip.on { background: var(--odf-panel2); border-color: var(--odf-line2); color: var(--odf-text); font-weight: 600; }
+.odf-catadd { border-style: dashed; color: var(--odf-brand); }
+.odf-catadd[disabled] { opacity: .45; cursor: default; }
+.odf-catdel { flex: 0 0 auto; height: 23px; padding: 0 8px; border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--odf-err); font: inherit; font-size: 10.5px; cursor: pointer; white-space: nowrap; }
+.odf-catdel:hover, .odf-catdel.confirm { background: color-mix(in srgb, var(--odf-err) 12%, transparent); }
+.odf-catdel[disabled] { opacity: .45; cursor: default; }
+.odf-catnew { display: flex; align-items: center; gap: 3px; margin-bottom: 5px; }
+.odf-catnew .odf-input { height: 26px; padding: 0 7px; font-size: 11.5px; flex: 1; min-width: 0; }
+.odf-selectbar { display: flex; align-items: center; gap: 4px; margin: 0 0 6px; }
+.odf-selectbtn { flex: 0 0 auto; height: 23px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--odf-line); background: transparent; color: var(--odf-muted); font: inherit; font-size: 10.5px; cursor: pointer; }
+.odf-selectbtn:hover { background: var(--odf-hover); color: var(--odf-text); }
+.odf-selectbtn[disabled] { opacity: .4; cursor: default; }
+.odf-selectbar .odf-grow { font-size: 10.5px; color: var(--odf-muted); }
+.odf-dragcheck { width: 16px; height: 16px; padding: 0; border-radius: 4px; border: 1px solid var(--odf-line2); background: transparent; color: #fff; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+.odf-dragcheck:hover { border-color: var(--odf-brand); }
+.odf-dragcheck.on { background: var(--odf-brand); border-color: var(--odf-brand); }
+.odf-list.selecting, .odf-list.selecting .odf-files-row { cursor: crosshair; }
+.odf-list.selecting { user-select: none; }
+.odf-files-row .odf-filemain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.odf-files-row .odf-filemain > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.odf-files-row .odf-filemeta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; color: var(--odf-muted); }
+.odf-originalname { cursor: default; touch-action: manipulation; }
+.odf-originaltip { position: fixed; z-index: 22; max-width: 260px; padding: 8px 10px; border-radius: 9px; background: var(--odf-panel); border: 1px solid var(--odf-line2); box-shadow: 0 12px 32px rgba(15, 23, 42, .28); pointer-events: none; animation: odf-panel-in .14s cubic-bezier(.2,.8,.2,1) both; user-select: none; }
+.odf-originaltip-title { font-size: 10px; color: var(--odf-muted); margin-bottom: 2px; }
+.odf-originaltip-name { font-size: 12px; font-weight: 600; color: var(--odf-text); word-break: break-all; }
+.odf-originaltip-src { margin-top: 4px; font-size: 10px; color: var(--odf-muted); word-break: break-all; }
+.odf-askmodal { position: fixed; inset: 0; z-index: 13; display: flex; align-items: center; justify-content: center; padding: 18px; background: rgba(8, 11, 16, .66); pointer-events: auto; animation: odf-capture-in .16s ease both; }
+.odf-askbox { width: min(560px, calc(100vw - 24px)); max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; background: var(--odf-panel); border: 1px solid var(--odf-line2); border-radius: 14px; box-shadow: 0 22px 60px rgba(0, 0, 0, .42); color: var(--odf-text); }
+.odf-askhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 10px 9px 14px; border-bottom: 1px solid var(--odf-line); }
+.odf-asktitle { font-size: 14px; font-weight: 650; }
+.odf-askbody { display: flex; flex-direction: column; gap: 10px; overflow: auto; padding: 12px 14px; }
+.odf-askfile { font-size: 10.5px; color: var(--odf-muted); }
+.odf-askfield { display: flex; flex-direction: column; gap: 4px; }
+.odf-asklabel { font-size: 11px; font-weight: 600; color: var(--odf-muted); letter-spacing: .01em; }
+.odf-askcontext { max-height: 104px; overflow: auto; padding: 8px 9px; border-radius: 8px; border: 1px solid var(--odf-line); background: var(--odf-hover); font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; user-select: text; }
+.odf-askimage { display: block; max-width: 100%; max-height: 150px; object-fit: contain; align-self: flex-start; border: 1px solid var(--odf-line); border-radius: 8px; background: #111; }
+.odf-askinput { width: 100%; min-height: 84px; resize: vertical; padding: 8px 9px; border: 1px solid var(--odf-line2); border-radius: 8px; background: var(--odf-panel); color: var(--odf-text); font: inherit; font-size: 12px; line-height: 1.55; }
+.odf-askinput:focus { outline: none; border-color: var(--odf-brand); box-shadow: 0 0 0 2px color-mix(in srgb, var(--odf-brand) 18%, transparent); }
+.odf-askhint { font-size: 10.5px; line-height: 1.45; color: var(--odf-muted); }
+.odf-answerwrap { margin-top: 2px; padding-top: 9px; border-top: 1px dashed var(--odf-line); }
+.odf-answerhead { display: flex; align-items: center; gap: 7px; }
+.odf-answerhead .odf-askhint { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.odf-answertext { margin-top: 6px; max-height: 240px; overflow: auto; padding: 8px 9px; border-radius: 8px; background: var(--odf-hover); font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; user-select: text; }
+.odf-askfoot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 14px 12px; border-top: 1px solid var(--odf-line); }
+.odf-files-row .odf-input { height: 26px; padding: 0 7px; font-size: 11.5px; flex: 1; min-width: 0; }
+.odf-files-row .odf-row-actions { display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+.odf-files-row .odf-confirm { color: var(--odf-err); }
+.odf-files-row.is-confirm { background: color-mix(in srgb, var(--odf-err) 8%, transparent); }
+.odf-files-row { display: flex; align-items: center; gap: 7px; padding: 6px 7px; border-radius: 8px; }
+.odf-files-row:hover { background: var(--odf-hover); }
+.odf-files-row .odf-grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.odf-files-row .odf-small { flex: 0 0 auto; font-size: 10.5px; color: var(--odf-muted); }
+.odf-savepath { margin-top: 8px; padding: 7px 8px; border-radius: 8px; background: var(--odf-hover); border: 1px dashed var(--odf-line2); font: 10.5px/1.45 ui-monospace, Consolas, monospace; word-break: break-all; color: var(--odf-text); user-select: text; }
+.odf-layer.odf-capturing .odf-column,
+.odf-layer.odf-capturing .odf-orb,
+.odf-layer.odf-capturing .odf-panel,
+.odf-layer.odf-capturing .odf-ctx,
+.odf-layer.odf-capturing .odf-dict,
+.odf-layer.odf-capturing .odf-busy,
+.odf-layer.odf-capturing .odf-toasts,
+.odf-layer.odf-capturing .odf-pillgroup { visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }
 .odf-tabs { display: flex; gap: 4px; padding: 0 0 8px; }
 .odf-tab { height: 26px; padding: 0 9px; border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--odf-muted); font: inherit; font-size: 11px; cursor: pointer; }
 .odf-tab:hover { background: var(--odf-hover); }
@@ -760,11 +1010,17 @@ const ODF_ICONS = {
   pause: [['rect', { x: 7, y: 5, width: 3.5, height: 14, rx: 1 }], ['rect', { x: 13.5, y: 5, width: 3.5, height: 14, rx: 1 }]],
   play: [['path', { d: 'M8 5l11 7-11 7z' }]],
   check: [['path', { d: 'M4.5 12.5 9 17l10.5-10.5' }]],
+  edit: [['path', { d: 'M4 20h4L19 9l-4-4L4 16z' }], ['path', { d: 'M13.5 6.5l4 4' }]],
   warning: [['path', { d: 'M12 3.5 21 20H3z' }], ['path', { d: 'M12 9v5' }], ['circle', { cx: 12, cy: 17, r: 0.8 }]],
   book: [['path', { d: 'M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5z' }], ['path', { d: 'M4 18.5V5.5' }], ['path', { d: 'M8 7h8M8 10.5h6' }]],
   prev: [['path', { d: 'M14.5 6 8.5 12l6 6' }]],
   next: [['path', { d: 'M9.5 6l6 6-6 6' }]],
   file: [['path', { d: 'M6 3.5h7l5 5V20H6z' }], ['path', { d: 'M13 3.5v5h5' }]],
+  capture: [['path', { d: 'M4 9V5h4' }], ['path', { d: 'M20 9V5h-4' }], ['path', { d: 'M4 15v4h4' }], ['path', { d: 'M20 15v4h-4' }], ['circle', { cx: 12, cy: 12, r: 3.2 }]],
+  files: [['path', { d: 'M3.5 7.5V18a1.5 1.5 0 0 0 1.5 1.5h14a1.5 1.5 0 0 0 1.5-1.5V9A1.5 1.5 0 0 0 19 7.5h-7L10 5H5A1.5 1.5 0 0 0 3.5 6.5z' }], ['path', { d: 'M4 9h16' }]],
+  refresh: [['path', { d: 'M20 11a8 8 0 1 0-2.3 5.7' }], ['path', { d: 'M20 4v7h-7' }]],
+  ask: [['path', { d: 'M12 3.5l1.9 4.6L18.5 10l-4.6 1.9L12 16.5l-1.9-4.6L5.5 10l4.6-1.9z' }], ['path', { d: 'M18 15l.9 2.1L21 18l-2.1.9L18 21l-.9-2.1L15 18l2.1-.9z' }]],
+  send: [['path', { d: 'M21 3.5 10 14.5' }], ['path', { d: 'M21 3.5 14.5 21l-4-6.5L4 10.5z' }]],
   up: [['path', { d: 'M12 20V5' }], ['path', { d: 'M6.5 10.5 12 5l5.5 5.5' }]],
   down: [['path', { d: 'M12 4v15' }], ['path', { d: 'M6.5 13.5 12 19l5.5-5.5' }]],
   download: [['path', { d: 'M12 4v11' }], ['path', { d: 'M7.5 11 12 15.5 16.5 11' }], ['path', { d: 'M5 20h14' }]],
@@ -822,7 +1078,13 @@ function tabBody(tabId) {
 }
 
 function previewContentOf(body) {
-  return body ? body.querySelector('[data-textpreview-content]') : null
+  if (!body) return null
+  const direct = body.querySelector('[data-textpreview-content]')
+  if (direct) return direct
+  const candidates = [...body.querySelectorAll(
+    '[data-markdown-body], .markdown-body, [data-code-body], [data-document-body], [data-pdf-text], iframe, article, pre',
+  )].filter(isShown)
+  return candidates[0] || null
 }
 
 // The content row also hosts the workspace file navigator. Search and text
@@ -831,7 +1093,7 @@ function documentContentOf(body) {
   const content = previewContentOf(body)
   if (!content) return null
   const children = [...content.children].filter(element => !element.matches(
-    '[data-files-navigator-row], [data-sidebar-files], [data-files-navigator]',
+    '[data-files-navigator-row], [data-sidebar-files], [data-files-navigator], [data-textpreview-path], [data-document-zoom-controls]',
   ))
   return children[0] || content
 }
@@ -856,14 +1118,19 @@ function readActive(service) {
   if (!tab) return { expanded, tabId: '', contentId: '', file: null, sessionId: mounted || '', title: '' }
   const parsed = parseFileAddress(tab.contentId)
   const base = { expanded, tabId: tab.id || '', contentId: tab.contentId || '', title: tab.title || '' }
-  if (!parsed) return { ...base, file: null, sessionId: mounted || '' }
+  let file = parsed
+  if (!file && mounted) {
+    const label = tabBody(tab.id)?.querySelector('[data-textpreview-path]')?.textContent?.trim()
+    if (label) file = { sessionId: mounted, path: label }
+  }
+  if (!file) return { ...base, file: null, sessionId: mounted || '' }
   return {
     ...base,
-    file: { sessionId: parsed.sessionId, path: parsed.path },
-    sessionId: parsed.sessionId,
-    path: parsed.path,
-    kind: kindOf(parsed.path),
-    name: basename(parsed.path),
+    file: { sessionId: file.sessionId, path: file.path },
+    sessionId: file.sessionId,
+    path: file.path,
+    kind: kindOf(file.path),
+    name: basename(file.path),
   }
 }
 
@@ -878,17 +1145,20 @@ function sameActive(left, right) {
 function useActiveFile(service) {
   const [state, setState] = useState(() => readActive(service))
   useEffect(() => {
-    if (!service) { setState(null); return undefined }    let alive = true
+    if (!service) { setState(null); return undefined }
+    let alive = true
     const read = () => {
       if (!alive) return
       const next = readActive(service)
       setState(previous => (sameActive(previous, next) ? previous : next))
     }
     read()
-    const timer = window.setInterval(read, 800)
+    const tick = () => { if (document.visibilityState !== 'hidden') read() }
+    const timer = window.setInterval(tick, 1000)
     const onChange = () => read()
     window.addEventListener('focus', onChange)
     document.addEventListener('click', onChange, true)
+    document.addEventListener('visibilitychange', onChange)
     let unsubscribe = () => {}
     if (service.mounted && typeof service.mounted.subscribe === 'function') {
       try { unsubscribe = service.mounted.subscribe(read) } catch { unsubscribe = () => {} }
@@ -898,6 +1168,7 @@ function useActiveFile(service) {
       window.clearInterval(timer)
       window.removeEventListener('focus', onChange)
       document.removeEventListener('click', onChange, true)
+      document.removeEventListener('visibilitychange', onChange)
       try { unsubscribe() } catch { /* already gone */ }
     }
   }, [service])
@@ -1032,38 +1303,14 @@ async function fitWidth(active) {
 // React-owned nodes.
 // ---------------------------------------------------------------------------
 
-function searchRanges(root, query) {
-  const needle = String(query || '').toLowerCase()
-  if (!root || !needle) return []
-  const ranges = []
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode(node) {
-      const value = node.nodeValue
-      if (!value || !value.trim()) return NodeFilter.FILTER_REJECT
-      const parent = node.parentElement
-      if (!parent) return NodeFilter.FILTER_REJECT
-      if (parent.closest('script, style, noscript, [aria-hidden="true"], [data-files-navigator-row], [data-sidebar-files], [data-files-navigator], [data-document-zoom-controls]')) return NodeFilter.FILTER_REJECT
-      if (parent.getClientRects().length === 0) return NodeFilter.FILTER_REJECT
-      return NodeFilter.FILTER_ACCEPT
-    },
-  })
-  let node = walker.nextNode()
-  while (node) {
-    const text = node.nodeValue
-    const lower = text.toLowerCase()
-    let index = lower.indexOf(needle)
-    while (index >= 0) {
-      const range = document.createRange()
-      range.setStart(node, index)
-      range.setEnd(node, index + needle.length)
-      ranges.push(range)
-      if (ranges.length >= 400) return ranges
-      index = lower.indexOf(needle, index + Math.max(1, needle.length))
-    }
-    node = walker.nextNode()
-  }
-  return ranges
-}
+// PDF text layers split a single visual line into many spans (and sometimes a
+// word into several nodes), so a per-node indexOf misses matches such as
+// "office-desk". We concatenate every searchable text node, find the needle in
+// that flat string, then map the hit back to one Range (possibly spanning
+// several nodes).
+
+// Search helpers (flattenTextNodes / segmentAt / searchRanges) live in
+// src/search.js, which is concatenated earlier into the same bundle scope.
 
 function selectRange(range) {
   if (!range) return
@@ -1425,6 +1672,7 @@ function SearchPanel({ active, initialQuery, onClose, style }) {
   const inputRef = useRef(null)
   const rootRef = useRef(null)
   const rangesRef = useRef([])
+  const diagRef = useRef(null)
 
   useEffect(() => {
     const panel = inputRef.current?.closest('.odf-panel')
@@ -1451,13 +1699,25 @@ function SearchPanel({ active, initialQuery, onClose, style }) {
 
   useEffect(() => {
     const body = active?.tabId ? tabBody(active.tabId) : null
-    const root = previewContentOf(body)
-    const documentRoot = documentContentOf(body)
+    const root = previewContentOf(body) || body
+    const documentRoot = documentContentOf(body) || body
     const frame = zoomFrameOf(body)
     const textRoots = frame
       ? [...frame.querySelectorAll('[data-pdf-text]')]
-      : (documentRoot ? [documentRoot] : [])
-    rootRef.current = root
+      : []
+    if (documentRoot) textRoots.push(documentRoot)
+    // Some host builds render the PDF text layer under a different marker;
+    // fall back to the whole preview so "no text" is only reported when the
+    // preview really has none.
+    if (!textRoots.length && root) textRoots.push(root)
+    // The PDF text layers live inside the zoom frame and are NOT inside the
+    // text-preview wrapper, so search that frame when it exists.
+    // PDF text layers are the authoritative source; search them directly so the
+    // result never depends on how the surrounding preview is nested.
+    const layerRoots = textRoots.filter(element =>
+      element.matches?.('[data-pdf-text]') && (element.textContent || '').trim())
+    const searchRoots = layerRoots.length ? layerRoots : (frame ? [frame] : (root ? [root] : []))
+    rootRef.current = searchRoots
     rangesRef.current = []
     clearSelection()
     setCount(0)
@@ -1470,8 +1730,22 @@ function SearchPanel({ active, initialQuery, onClose, style }) {
       setNote('右侧栏里没有可搜索的预览。')
       return
     }
-    if (!textRoots.some(element => (element.innerText || '').trim())) {
-      setNote('这个文件没有可搜索的文字（图片、HTML 或尚未渲染）。')
+    const stats = { roots: textRoots.length, chars: 0, nodes: 0, pdf: 0, layerChars: [], layerSample: '', rootKind: layerRoots.length ? 'layers' : (frame ? 'frame' : 'root') }
+    for (const element of textRoots) {
+      stats.chars += (element.textContent || '').length
+      stats.nodes += element.querySelectorAll('*').length
+      if (element.matches?.('[data-pdf-text]') || element.closest?.('[data-pdf-text]')) {
+        stats.pdf += 1
+        const layerText = element.textContent || ''
+        stats.layerChars.push(layerText.length)
+        if (!stats.layerSample && layerText) {
+          stats.layerSample = layerText.slice(0, 40).replace(/\s+/g, ' ')
+        }
+      }
+    }
+    diagRef.current = stats
+    if (!stats.chars) {
+      setNote('这个文件没有可搜索的文字（图片、HTML 或尚未渲染）。PDF 请等页面渲染完再试。')
       return
     }
     setNote('')
@@ -1497,6 +1771,7 @@ function SearchPanel({ active, initialQuery, onClose, style }) {
         selectRange(ranges[0])
       } else {
         clearSelection()
+        setNote('没有匹配的文字。')
       }
     }, 180)
     return () => window.clearTimeout(timer)
@@ -1653,33 +1928,39 @@ function ClipboardPanel({ style, onClose, onToast }) {
 // Floating root: draggable orb, animated vertical column, panels.
 // ---------------------------------------------------------------------------
 
-function SelectionPill({ onLookup }) {
+function SelectionPill({ onLookup, onAsk }) {
   const selection = useSelection()
   if (!selection.visible || !selection.text) return null
-  return h('button', {
-    type: 'button',
-    className: 'odf-pill',
-    style: {
-      left: `${selection.x}px`, top: `${selection.y}px`, pointerEvents: 'auto',
-    },
-    title: '查词典',
+  const anchorX = selection.anchorX ?? selection.x
+  const anchorY = selection.anchorY ?? selection.y
+  return h('div', {
+    className: 'odf-pillgroup',
+    style: { left: `${selection.x}px`, top: `${selection.y}px`, pointerEvents: 'auto' },
     onMouseDown: (event) => event.preventDefault(),
-    onClick: () => {
-      onLookup?.(selection.text, selection.anchorX ?? selection.x, selection.anchorY ?? selection.y)
-      hideSelection()
-    },
-  }, h(FIcon, { name: 'book', size: 14 }), '查词')
+  },
+  h('button', {
+    type: 'button', className: 'odf-pill', title: '查词典',
+    onClick: () => { onLookup?.(selection.text, anchorX, anchorY); hideSelection() },
+  }, h(FIcon, { name: 'book', size: 14 }), '查词'),
+  h('button', {
+    type: 'button', className: 'odf-pill ask', title: '问 DeepSeek',
+    onClick: () => { onAsk?.(selection.text, anchorX, anchorY); hideSelection() },
+  }, h(FIcon, { name: 'ask', size: 14 }), '问AI'))
 }
 
-function TextContextMenu({ menu, style, onDictionary, onCopy, onFind }) {
+function TextContextMenu({ menu, style, onDictionary, onCopy, onFind, onClipboard, onAsk }) {
   if (!menu) return null
   return h('div', { className: 'odf-ctx', role: 'menu', 'aria-label': '选中文字操作', style },
     h('button', { type: 'button', className: 'odf-ctx-row', role: 'menuitem', onClick: onDictionary },
       h(FIcon, { name: 'book', size: 15 }), '查词典'),
+    h('button', { type: 'button', className: 'odf-ctx-row', role: 'menuitem', onClick: onAsk },
+      h(FIcon, { name: 'ask', size: 15 }), '问 DeepSeek'),
+    h('button', { type: 'button', className: 'odf-ctx-row', role: 'menuitem', onClick: onClipboard },
+      h(FIcon, { name: 'clipboard', size: 15 }), '存入超级剪贴板'),
     h('button', { type: 'button', className: 'odf-ctx-row', role: 'menuitem', onClick: onCopy },
       h(FIcon, { name: 'copy', size: 15 }), '复制选中文字'),
-    h('button', { type: 'button', className: 'odf-ctx-row', role: 'menuitem', onClick: onFind },
-      h(FIcon, { name: 'search', size: 15 }), '在预览中查找'))
+    onFind ? h('button', { type: 'button', className: 'odf-ctx-row', role: 'menuitem', onClick: onFind },
+      h(FIcon, { name: 'search', size: 15 }), '在预览中查找') : null)
 }
 
 function DictionaryPopover({ state, style, onClose, onRetry }) {
@@ -1704,9 +1985,35 @@ function DictionaryPopover({ state, style, onClose, onRetry }) {
             : h('div', null,
               ...(data?.translations || []).map((line, index) => h('div', { key: index, className: 'odf-dict-tr' },
                 h('div', { className: 'odf-dict-text' }, line))),
+              (data?.idiomSources || []).length
+                ? h('div', { className: 'odf-dict-sec' },
+                  h('div', { className: 'odf-dict-sec-title' }, '出处'),
+                  ...data.idiomSources.map((line, index) => h('div', { key: `src-${index}`, className: 'odf-dict-text' }, line)))
+                : null,
               ...(data?.examples || []).map((example, index) => h('div', { key: `ex-${index}`, className: 'odf-dict-ex' },
                 h('b', null, example.en),
-                example.zh ? h('div', null, example.zh) : null)))),
+                example.zh ? h('div', { className: 'odf-dict-ex-zh' }, example.zh) : null)),
+              (data?.idiomExamples || []).length
+                ? h('div', { className: 'odf-dict-sec' },
+                  h('div', { className: 'odf-dict-sec-title' }, '示例'),
+                  ...data.idiomExamples.map((line, index) => h('div', { key: `iex-${index}`, className: 'odf-dict-text' }, line)))
+                : null,
+              (data?.web || []).length
+                ? h('div', { className: 'odf-dict-sec' },
+                  h('div', { className: 'odf-dict-sec-title' }, '网络释义'),
+                  ...data.web.map((line, index) => h('div', { key: `web-${index}`, className: 'odf-dict-text' }, line)))
+                : null,
+              (data?.links || []).length
+                ? h('div', { className: 'odf-dict-links' },
+                  ...data.links.map((link, index) => h('a', {
+                    key: `lnk-${index}`,
+                    href: link.url,
+                    target: '_blank',
+                    rel: 'noopener noreferrer',
+                    className: 'odf-dict-link',
+                    title: link.url,
+                  }, link.label)))
+                : null)),
     h('div', { className: 'odf-dict-foot' },
       h('span', null, data?.source || '有道词典'),
       h('button', { type: 'button', onClick: onClose }, '关闭')))
@@ -1724,6 +2031,1018 @@ function ToastStack({ items, onDismiss }) {
       }, h(FIcon, { name: 'close', size: 12 })))))
 }
 
+function CaptureOverlay({ capture, onCancel, onAsk, onToast }) {
+  const stageRef = useRef(null)
+  const imgRef = useRef(null)
+  const dragRef = useRef(null)
+  const [selection, setSelection] = useState(null)
+  const [dragging, setDragging] = useState(false)
+  const [error, setError] = useState('')
+  const [imageReady, setImageReady] = useState(false)
+
+  useEffect(() => {
+    const onKey = (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); onCancel() }
+      else if (event.key === 'Enter' && selection) {
+        if (event.target?.closest?.('button, input, textarea, select')) return
+        event.preventDefault()
+        send()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
+  function localPoint(event) {
+    const stage = stageRef.current
+    if (!stage) return { x: 0, y: 0 }
+    const rect = stage.getBoundingClientRect()
+    return {
+      x: clamp(event.clientX - rect.left, 0, rect.width),
+      y: clamp(event.clientY - rect.top, 0, rect.height),
+    }
+  }
+
+  function down(event) {
+    if (!imageReady) return
+    event.preventDefault()
+    const point = localPoint(event)
+    dragRef.current = point
+    setDragging(true)
+    setSelection({ left: point.x, top: point.y, width: 0, height: 0 })
+    try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* ignore */ }
+  }
+
+  function move(event) {
+    if (!dragging || !dragRef.current) return
+    const point = localPoint(event)
+    const start = dragRef.current
+    setSelection({
+      left: Math.min(start.x, point.x),
+      top: Math.min(start.y, point.y),
+      width: Math.abs(point.x - start.x),
+      height: Math.abs(point.y - start.y),
+    })
+  }
+
+  function up(event) {
+    if (!dragging) return
+    setDragging(false)
+    try { event.currentTarget.releasePointerCapture?.(event.pointerId) } catch { /* ignore */ }
+    if (selection && (selection.width < 8 || selection.height < 8)) setSelection(null)
+  }
+
+  function send() {
+    if (!selection || !imgRef.current || !stageRef.current) return
+    const image = imgRef.current
+    const rect = stageRef.current.getBoundingClientRect()
+    const naturalWidth = image.naturalWidth
+    const naturalHeight = image.naturalHeight
+    if (!naturalWidth || !naturalHeight || !rect.width || !rect.height) { setError('截图尚未加载完成。'); return }
+    const sx = selection.left * naturalWidth / rect.width
+    const sy = selection.top * naturalHeight / rect.height
+    const sw = selection.width * naturalWidth / rect.width
+    const sh = selection.height * naturalHeight / rect.height
+    if (sw < 4 || sh < 4) { setError('选区太小。'); return }
+    const scale = Math.min(1, 1600 / Math.max(sw, sh))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(sw * scale))
+    canvas.height = Math.max(1, Math.round(sh * scale))
+    const context = canvas.getContext('2d')
+    if (!context) { setError('浏览器无法裁剪截图。'); return }
+    try {
+      context.drawImage(image, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height)
+      onAsk(canvas.toDataURL('image/jpeg', 0.85))
+    } catch (errorValue) {
+      setError(errorValue?.message || '截图裁剪失败。')
+    }
+  }
+
+  return h('div', { className: 'odf-capture', role: 'dialog', 'aria-label': '截图提问' },
+    h('div', { className: 'odf-capture-hint' }, '拖拽框选要解释的区域；截图不会包含浮动工具栏'),
+    h('div', {
+      ref: stageRef,
+      className: 'odf-capture-stage',
+      onPointerDown: down,
+      onPointerMove: move,
+      onPointerUp: up,
+      onPointerCancel: up,
+    },
+    h('img', {
+      ref: imgRef,
+      src: `${BASE}/api/capture?id=${encodeURIComponent(capture.id)}`,
+      alt: '桌面截图',
+      onLoad: () => { setImageReady(true); setError('') },
+      onError: () => { setImageReady(false); setError('截图加载失败，请重试。') },
+      draggable: false,
+    }),
+    h('div', { className: 'odf-capture-mask' }),
+    selection ? h('div', {
+      className: 'odf-capture-box',
+      style: {
+        left: `${selection.left}px`, top: `${selection.top}px`,
+        width: `${selection.width}px`, height: `${selection.height}px`,
+      },
+    }) : null),
+    h('div', { className: 'odf-capture-bar' },
+      h('span', { className: 'odf-grow' },
+        error || (selection
+          ? `已选 ${Math.round(selection.width)} × ${Math.round(selection.height)} px`
+          : imageReady ? '拖拽选择区域' : '截图加载中…')),
+      h('button', { type: 'button', className: 'odf-secondary', onClick: onCancel }, '取消'),
+      h('button', {
+        type: 'button', className: 'odf-primary', disabled: !selection || Boolean(error),
+        onClick: send,
+      }, '问 DeepSeek')))
+}
+
+function AskDialog({ draft, sessionId, onClose, onToast }) {
+  const hasImage = Boolean(draft.image)
+  const defaultQuestion = hasImage ? ODF_ASK_IMAGE_DEFAULT : ODF_ASK_TEXT_DEFAULT
+  const [question, setQuestion] = useState(draft.question || defaultQuestion)
+  const [modelsState, setModelsState] = useState({ loading: true, list: [], defaultModel: null, error: null })
+  const [selectedKey, setSelectedKey] = useState('')
+  const [reasoningEffort, setReasoningEffort] = useState('')
+  const [answer, setAnswer] = useState('')
+  const [answerMeta, setAnswerMeta] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const reqRef = useRef(null)
+  const inputRef = useRef(null)
+
+  const allModels = modelsState.list
+  const selectedModel = allModels.find(model => askModelKey(model.provider, model.id) === selectedKey) || null
+  const modelGroups = useMemo(() => {
+    const groups = new Map()
+    for (const model of allModels) {
+      if (!groups.has(model.provider)) groups.set(model.provider, { provider: model.provider, name: model.providerName || model.provider, models: [] })
+      groups.get(model.provider).models.push(model)
+    }
+    return [...groups.values()]
+  }, [allModels])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    getJson('/api/ask-models', {}, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return
+        const list = Array.isArray(data?.models) ? data.models : []
+        const picked = pickAskModel(list, data?.default, hasImage)
+        setModelsState({ loading: false, list, defaultModel: data?.default || null, error: null })
+        setSelectedKey(picked ? askModelKey(picked.provider, picked.id) : '')
+        const saved = readAskModelSelection()
+        const efforts = picked?.reasoning?.efforts || []
+        const defaultEffort = picked?.reasoning?.defaultEffort
+          && efforts.some(effort => effort.id === picked.reasoning.defaultEffort)
+          ? picked.reasoning.defaultEffort
+          : ''
+        const savedMatches = saved && picked && saved.provider === picked.provider && saved.model === picked.id
+        const savedEffort = savedMatches && saved.reasoningEffort !== undefined
+          && (saved.reasoningEffort === '' || efforts.some(effort => effort.id === saved.reasoningEffort))
+          ? saved.reasoningEffort
+          : defaultEffort
+        setReasoningEffort(savedEffort)
+      })
+      .catch((err) => {
+        if (err?.name === 'AbortError') return
+        setModelsState({ loading: false, list: [], defaultModel: null, error: err?.message || '读取模型列表失败。' })
+      })
+    return () => controller.abort()
+  }, [hasImage])
+
+  useEffect(() => {
+    inputRef.current?.focus?.()
+    return () => { try { reqRef.current?.abort() } catch { /* ignore */ } }
+  }, [])
+
+  useEffect(() => {
+    const onKey = (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close() }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
+  const imageSrc = draft.imageUrl
+    || (draft.image ? `data:${draft.image.mediaType};base64,${draft.image.data}` : '')
+
+  function close() {
+    try { reqRef.current?.abort() } catch { /* ignore */ }
+    reqRef.current = null
+    onClose()
+  }
+
+  function changeModel(event) {
+    const value = event.target.value
+    setSelectedKey(value)
+    const model = allModels.find(item => askModelKey(item.provider, item.id) === value)
+    if (!model) return
+    const efforts = model.reasoning?.efforts || []
+    const defaultEffort = model.reasoning?.defaultEffort && efforts.some(effort => effort.id === model.reasoning.defaultEffort)
+      ? model.reasoning.defaultEffort
+      : ''
+    setReasoningEffort(defaultEffort)
+    saveAskModelSelection({ provider: model.provider, model: model.id, reasoningEffort: defaultEffort })
+  }
+
+  function changeReasoning(event) {
+    const value = event.target.value
+    setReasoningEffort(value)
+    if (selectedModel) saveAskModelSelection({
+      provider: selectedModel.provider,
+      model: selectedModel.id,
+      reasoningEffort: value,
+    })
+  }
+
+  async function submit() {
+    if (busy) return
+    const model = selectedModel
+    if (!model) { setError('请先选择一个模型。'); return }
+    const controller = new AbortController()
+    reqRef.current = controller
+    setBusy(true)
+    setError('')
+    setAnswer('')
+    setAnswerMeta(null)
+    try {
+      const data = await postJson('/api/ask', {
+        sessionId,
+        provider: model.provider,
+        model: model.id,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        question: question.trim(),
+        ...(draft.text ? { text: draft.text } : {}),
+        ...(draft.image ? { image: draft.image } : {}),
+        ...(draft.fileName ? { fileName: draft.fileName } : {}),
+      }, controller.signal)
+      if (!controller.signal.aborted) {
+        setAnswer(String(data?.answer || ''))
+        setAnswerMeta({ providerName: model.providerName || model.provider, modelName: model.name || model.id })
+        if (!data?.answer) setError('模型没有返回文本。')
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError') setError(err?.message || '提问失败。')
+    } finally {
+      if (reqRef.current === controller) reqRef.current = null
+      setBusy(false)
+    }
+  }
+
+  const modelEnabled = !modelsState.loading && Boolean(selectedModel)
+    && (!hasImage || askModelSupportsImage(selectedModel))
+  const imageFiltered = hasImage && allModels.some(model => !askModelSupportsImage(model))
+
+  return h('div', { className: 'odf-askmodal', role: 'dialog', 'aria-label': '问 DeepSeek' },
+    h('div', { className: 'odf-askbox' },
+      h('div', { className: 'odf-askhead' },
+        h('div', { className: 'odf-asktitle' }, '问 DeepSeek'),
+        h('button', { type: 'button', className: 'odf-iconbtn', title: '关闭', 'aria-label': '关闭提问框', onClick: close },
+          h(FIcon, { name: 'close', size: 16 }))),
+      h('div', { className: 'odf-askbody' },
+        draft.fileName ? h('div', { className: 'odf-askfile' }, `来源文件：${draft.fileName}`) : null,
+        draft.text ? h('div', { className: 'odf-askfield' },
+          h('div', { className: 'odf-asklabel' }, '选中文本'),
+          h('div', { className: 'odf-askcontext' }, draft.text)) : null,
+        imageSrc ? h('div', { className: 'odf-askfield' },
+          h('div', { className: 'odf-asklabel' }, '截图区域'),
+          h('img', { src: imageSrc, alt: '截图区域', className: 'odf-askimage' })) : null,
+        h('div', { className: 'odf-askfield' },
+          h('label', { className: 'odf-asklabel', htmlFor: 'odf-ask-question' }, '问题'),
+          h('textarea', {
+            id: 'odf-ask-question', ref: inputRef, className: 'odf-askinput',
+            value: question, maxLength: 4000, rows: 3,
+            placeholder: defaultQuestion,
+            onChange: event => setQuestion(event.target.value),
+            onKeyDown: (event) => {
+              if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); submit() }
+            },
+          }),
+          h('div', { className: 'odf-askhint' }, '默认问题保持原样，可直接修改。')),
+        h('div', { className: 'odf-askfield' },
+          h('label', { className: 'odf-asklabel', htmlFor: 'odf-ask-model' }, '本功能模型'),
+          modelsState.loading
+            ? h('div', { className: 'odf-askhint' }, h('span', { className: 'odf-spinner' }), ' 读取模型列表…')
+            : modelsState.error
+              ? h('div', { className: 'odf-err' }, modelsState.error)
+              : !allModels.length
+                ? h('div', { className: 'odf-err' }, hasImage ? '没有支持图片的模型，请先配置。' : '没有可用的模型，请先配置。')
+                : h('select', {
+                id: 'odf-ask-model', className: 'odf-select', value: selectedKey,
+                disabled: busy || !allModels.length,
+                onChange: changeModel,
+              }, modelGroups.map(group => h('optgroup', { key: group.provider, label: group.name },
+                group.models.map((model) => {
+                  const incompatible = hasImage && !askModelSupportsImage(model)
+                  const label = model.name && model.name !== model.id ? `${model.name} (${model.id})` : model.id
+                  return h('option', {
+                    key: askModelKey(model.provider, model.id), value: askModelKey(model.provider, model.id),
+                    disabled: incompatible,
+                  }, `${label}${incompatible ? '（不支持图片）' : ''}`)
+                })))),
+          h('div', { className: 'odf-askhint' },
+            '只影响本功能，不改变当前对话使用的模型或 DSH 默认模型设置。',
+            imageFiltered ? ' 不支持图片的模型仍会列出，但截图时不可选。' : '')),
+        h('div', { className: 'odf-askfield' },
+          h('label', { className: 'odf-asklabel', htmlFor: 'odf-ask-reasoning' }, '推理等级'),
+          selectedModel?.reasoning?.efforts?.length
+            ? h('select', {
+              id: 'odf-ask-reasoning', className: 'odf-select', value: reasoningEffort,
+              disabled: busy, onChange: changeReasoning,
+            },
+            h('option', { value: '' }, '模型默认'),
+            selectedModel.reasoning.efforts.map(effort => h('option', { key: effort.id, value: effort.id },
+              effort.name || effort.id)))
+            : h('div', { className: 'odf-askhint' }, selectedModel ? '该模型未声明可调推理等级。' : '选择模型后可设置推理等级。'),
+          h('div', { className: 'odf-askhint' }, '推理等级同样只作用于本功能，不影响当前对话。')),
+        error ? h('div', { className: 'odf-err', role: 'alert' }, error) : null,
+        answer ? h('div', { className: 'odf-answerwrap' },
+          h('div', { className: 'odf-answerhead' },
+            h('span', { className: 'odf-asklabel' }, '回答'),
+            answerMeta ? h('span', { className: 'odf-askhint' }, `${answerMeta.providerName} / ${answerMeta.modelName}`) : null,
+            h('button', {
+              type: 'button', className: 'odf-mini', title: '复制回答', 'aria-label': '复制回答',
+              onClick: () => copyText(answer).then(ok => onToast(ok ? 'ok' : 'err', ok ? '回答已复制。' : '复制失败。')),
+            }, h(FIcon, { name: 'copy', size: 13 }))),
+          h('div', { className: 'odf-answertext' }, answer)) : null,
+        h('div', { className: 'odf-askhint' }, '回答只显示在这里，不会写入当前对话，也不会更改对话模型。')),
+      h('div', { className: 'odf-askfoot' },
+        h('button', { type: 'button', className: 'odf-secondary', onClick: close }, busy ? '取消请求' : '取消'),
+        h('button', {
+          type: 'button', className: 'odf-primary', disabled: busy || !modelEnabled,
+          onClick: submit, title: 'Ctrl/Cmd + Enter',
+        }, busy ? h('span', null, h('span', { className: 'odf-spinner' }), ' 正在回答…') : '问 DeepSeek'))))
+}
+
+function SessionFilesPanel({ active, style, onClose, onToast }) {
+  const [state, setState] = useState({ loading: true, files: [], error: null, source: 'none' })
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(null)
+  const [tab, setTab] = useState('pending')
+  const [sort, setSort] = useState('time')
+  const [archives, setArchives] = useState({ loading: true, files: [], error: null, archives: 0, categories: [] })
+  const [renaming, setRenaming] = useState(null)
+  const [confirmDelete, setConfirmDelete] = useState('')
+  const [confirmCategoryDelete, setConfirmCategoryDelete] = useState(false)
+  const [rowBusy, setRowBusy] = useState('')
+  const [categorizing, setCategorizing] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState('__all')
+  const [creatingCategory, setCreatingCategory] = useState(false)
+  const [categoryName, setCategoryName] = useState('')
+  const [selected, setSelected] = useState(() => new Set())
+  const [dragSelecting, setDragSelecting] = useState(false)
+  const dragSelectRef = useRef(null)
+  const [nameHint, setNameHint] = useState(null)
+  const nameHintTimerRef = useRef(0)
+  const nameHintHideRef = useRef(0)
+  const nameHintStartRef = useRef(null)
+  const sessionId = active?.sessionId || ''
+
+  // "Pending" means a change newer than its latest archive copy. Archived
+  // files disappear from this tab; editing the original brings them back.
+  const archivedLatest = new Map()
+  for (const file of archives.files) {
+    const key = archiveRelKey(file.originalPath)
+    if (!key) continue
+    const at = Number(file.savedAtMs) || 0
+    if (!archivedLatest.has(key) || archivedLatest.get(key) < at) archivedLatest.set(key, at)
+  }
+  const pendingVisible = state.files.filter((file) => {
+    const at = archivedLatest.get(archiveRelKey(file.path))
+    return !at || (Number(file.mtimeMs) || 0) > at
+  })
+
+  function typeOf(name) {
+    return String(name || '').split('.').pop().toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)
+  }
+
+  function formatBytes(value) {
+    const bytes = Number(value) || 0
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  }
+
+  function formatTime(value) {
+    const date = new Date(Number(value) || 0)
+    if (Number.isNaN(date.getTime())) return ''
+    const pad = (number) => String(number).padStart(2, '0')
+    return `${date.getMonth() + 1}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  }
+
+  function sortItems(items, mode, savedItems) {
+    const list = [...items]
+    if (mode === 'type') {
+      return list.sort((a, b) => {
+        const typeA = typeOf(savedItems ? a.name : a.path)
+        const typeB = typeOf(savedItems ? b.name : b.path)
+        return typeA.localeCompare(typeB) || String(a.display || a.path).localeCompare(String(b.display || b.path), 'zh-CN', { numeric: true })
+      })
+    }
+    if (mode === 'name') {
+      return list.sort((a, b) => String(a.display || a.path).localeCompare(String(b.display || b.path), 'zh-CN', { numeric: true, sensitivity: 'base' }))
+    }
+    if (savedItems) return list.sort((a, b) => (b.savedAtMs || 0) - (a.savedAtMs || 0) || String(a.display).localeCompare(String(b.display), 'zh-CN'))
+    return list.sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0) || String(a.display || a.path).localeCompare(String(b.display || b.path), 'zh-CN', { numeric: true }))
+  }
+
+  function toggleSelected(filePath) {
+    setSelected(current => {
+      const next = new Set(current)
+      if (next.has(filePath)) next.delete(filePath)
+      else next.add(filePath)
+      return next
+    })
+  }
+
+  function selectAll() {
+    setSelected(new Set(pendingVisible.map(file => file.path)))
+  }
+
+  function invertSelected() {
+    setSelected(current => new Set(pendingVisible.map(file => file.path).filter(filePath => !current.has(filePath))))
+  }
+
+  function setPathSelected(filePath, checked) {
+    setSelected(current => {
+      if (current.has(filePath) === checked) return current
+      const next = new Set(current)
+      if (checked) next.add(filePath)
+      else next.delete(filePath)
+      return next
+    })
+  }
+
+  function beginSelectDrag(event, file) {
+    if (event.button !== undefined && event.button !== 0) return
+    const target = event.target
+    if (target && target.closest && target.closest('button:not(.odf-dragcheck), a, select, input')) return
+    event.preventDefault()
+    const desired = !selected.has(file.path)
+    dragSelectRef.current = { desired, last: file.path, pointerId: event.pointerId }
+    setDragSelecting(true)
+    setPathSelected(file.path, desired)
+    try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* ignore */ }
+  }
+
+  useEffect(() => {
+    if (!dragSelecting) return undefined
+    const move = (event) => {
+      const drag = dragSelectRef.current
+      if (!drag) return
+      const element = document.elementFromPoint(event.clientX, event.clientY)
+      const row = element?.closest?.('[data-odf-pending-path]')
+      if (!row) return
+      const filePath = row.getAttribute('data-odf-pending-path')
+      if (!filePath || drag.last === filePath) return
+      drag.last = filePath
+      setPathSelected(filePath, drag.desired)
+    }
+    const finish = () => {
+      dragSelectRef.current = null
+      setDragSelecting(false)
+    }
+    document.addEventListener('pointermove', move, true)
+    document.addEventListener('pointerup', finish, true)
+    document.addEventListener('pointercancel', finish, true)
+    window.addEventListener('blur', finish)
+    return () => {
+      document.removeEventListener('pointermove', move, true)
+      document.removeEventListener('pointerup', finish, true)
+      document.removeEventListener('pointercancel', finish, true)
+      window.removeEventListener('blur', finish)
+    }
+  }, [dragSelecting])
+
+  async function refreshArchives() {
+    if (!sessionId) return
+    setArchives(current => ({ ...current, loading: true, error: null }))
+    try {
+      const data = await getJson('/api/session-archive', { sessionId })
+      setArchives({
+        loading: false,
+        files: Array.isArray(data?.files) ? data.files : [],
+        error: null,
+        archives: data?.archives || 0,
+        categories: Array.isArray(data?.categories) ? data.categories : [],
+      })
+    } catch (error) {
+      setArchives({ loading: false, files: [], error: error?.message || '读取归档失败。', archives: 0, categories: [] })
+    }
+  }
+
+  useEffect(() => {
+    if (!sessionId) {
+      setState({ loading: false, files: [], error: '当前没有会话。', source: 'none' })
+      setArchives({ loading: false, files: [], error: '当前没有会话。', archives: 0, categories: [] })
+      return undefined
+    }
+    const controller = new AbortController()
+    setState(current => ({ ...current, loading: true, error: null }))
+    getJson('/api/session-files', { sessionId }, controller.signal)
+      .then(data => setState({
+        loading: false,
+        files: Array.isArray(data?.files) ? data.files : [],
+        error: null,
+        source: data?.source || 'none',
+        cwd: data?.cwd || '',
+      }))
+      .catch(error => {
+        if (error?.name !== 'AbortError') setState({ loading: false, files: [], error: error?.message || '读取会话文件失败。', source: 'none' })
+      })
+    const archiveController = new AbortController()
+    getJson('/api/session-archive', { sessionId }, archiveController.signal)
+      .then(data => setArchives({
+        loading: false,
+        files: Array.isArray(data?.files) ? data.files : [],
+        error: null,
+        archives: data?.archives || 0,
+        categories: Array.isArray(data?.categories) ? data.categories : [],
+      }))
+      .catch(error => {
+        if (error?.name !== 'AbortError') setArchives({ loading: false, files: [], error: error?.message || '读取归档失败。', archives: 0, categories: [] })
+      })
+    return () => { controller.abort(); archiveController.abort() }
+  }, [sessionId])
+
+  useEffect(() => {
+    setSelected(current => {
+      if (!current.size) return current
+      const paths = new Set(pendingVisible.map(file => file.path))
+      const next = new Set([...current].filter(filePath => paths.has(filePath)))
+      return next.size === current.size ? current : next
+    })
+  }, [state.files, archives.files])
+
+  async function saveAll() {
+    if (saving) return
+    const paths = pendingVisible.filter(file => selected.has(file.path)).map(file => file.path).filter(Boolean)
+    const useCurrent = !paths.length && !pendingVisible.length && Boolean(active?.file)
+    if (!paths.length && !useCurrent) { onToast('warn', '请先勾选要归档的文件。'); return }
+    setSaving(true)
+    try {
+      const result = await postJson('/api/save-session-files', {
+        sessionId,
+        ...(paths.length ? { paths } : { paths: [active.file.path] }),
+      })
+      setSaved(result)
+      setTab('saved')
+      setSelected(new Set())
+      onToast('ok', `已保存 ${result.copied} 个文件到 ${result.relativeDirectory}`)
+      await refreshArchives()
+    } catch (error) {
+      onToast('err', error?.message || '保存失败。')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  function startRename(file) {
+    setConfirmDelete('')
+    setCategorizing('')
+    setRenaming({ id: file.id, value: file.alias || '' })
+  }
+
+  function clearNameHintTimer() {
+    if (nameHintTimerRef.current) {
+      window.clearTimeout(nameHintTimerRef.current)
+      nameHintTimerRef.current = 0
+    }
+    nameHintStartRef.current = null
+  }
+
+  function beginNameHint(event, file) {
+    if (event.button !== undefined && event.button !== 0) return
+    clearNameHintTimer()
+    window.clearTimeout(nameHintHideRef.current)
+    nameHintHideRef.current = 0
+    setNameHint(null)
+    const point = { x: event.clientX, y: event.clientY }
+    nameHintStartRef.current = point
+    nameHintTimerRef.current = window.setTimeout(() => {
+      nameHintTimerRef.current = 0
+      nameHintStartRef.current = null
+      setNameHint({
+        id: file.id,
+        name: file.name,
+        source: basename(file.originalPath || ''),
+        x: point.x,
+        y: point.y,
+      })
+      nameHintHideRef.current = window.setTimeout(() => {
+        nameHintHideRef.current = 0
+        setNameHint(null)
+      }, 2600)
+    }, 480)
+  }
+
+  function moveNameHint(event) {
+    const start = nameHintStartRef.current
+    if (!start) return
+    if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8) clearNameHintTimer()
+  }
+
+  useEffect(() => () => {
+    clearNameHintTimer()
+    window.clearTimeout(nameHintHideRef.current)
+  }, [])
+
+  useEffect(() => {
+    if (!nameHint) return
+    if (!archives.files.some(file => file.id === nameHint.id)) setNameHint(null)
+  }, [archives.files, nameHint])
+
+  async function commitRename(file) {
+    if (!renaming || rowBusy) return
+    const alias = String(renaming.value || '').trim().slice(0, 120)
+    setRowBusy(file.id)
+    try {
+      await postJson('/api/rename-session-archive', {
+        sessionId, manifestRelativePath: file.manifestRelativePath, savedRelative: file.savedRelative, alias,
+      })
+      setArchives(current => ({
+        ...current,
+        files: current.files.map(item => (item.id === file.id
+          ? { ...item, alias, display: alias || item.name }
+          : item)),
+      }))
+      setRenaming(null)
+      onToast('ok', alias ? '已在归档目录赋予新显示名；原文件名未改变。' : '已清除显示名。')
+    } catch (error) {
+      onToast('err', error?.message || '命名失败。')
+    } finally {
+      setRowBusy('')
+    }
+  }
+
+  async function deleteArchive(file) {
+    if (rowBusy) return
+    setRowBusy(file.id)
+    try {
+      await postJson('/api/delete-session-archive', {
+        sessionId, manifestRelativePath: file.manifestRelativePath, savedRelative: file.savedRelative,
+      })
+      setArchives(current => ({ ...current, files: current.files.filter(item => item.id !== file.id) }))
+      setConfirmDelete('')
+      setRenaming(null)
+      onToast('ok', '已删除归档副本；原文件未被删除。')
+    } catch (error) {
+      onToast('err', error?.message || '删除失败。')
+    } finally {
+      setRowBusy('')
+    }
+  }
+
+  async function createCategory() {
+    const name = categoryName.trim()
+    if (!name || rowBusy) return
+    setRowBusy('__category')
+    try {
+      const result = await postJson('/api/session-archive-category', { sessionId, name })
+      const categories = Array.isArray(result?.categories) ? result.categories : archives.categories
+      setArchives(current => ({ ...current, categories }))
+      setCategoryFilter(result?.name || name)
+      setCategoryName('')
+      setCreatingCategory(false)
+      onToast('ok', `已创建分类文件夹：${result?.name || name}`)
+    } catch (error) {
+      onToast('err', error?.message || '创建分类失败。')
+    } finally {
+      setRowBusy('')
+    }
+  }
+
+  async function deleteCategory() {
+    const category = categoryFilter
+    if (!category || category === '__all' || category === '__uncat' || rowBusy) return
+    if (!confirmCategoryDelete) {
+      setConfirmCategoryDelete(true)
+      onToast('warn', '再点一次确认删除分类；分类里的归档副本会移回未分类，原文件不动。')
+      return
+    }
+    setRowBusy('__categorydelete')
+    try {
+      const result = await postJson('/api/delete-session-archive-category', { sessionId, name: category })
+      setConfirmCategoryDelete(false)
+      setCategoryFilter('__all')
+      await refreshArchives()
+      onToast('ok', `已删除分类 ${result?.name || category}，${result?.moved || 0} 个文件移回未分类。`)
+    } catch (error) {
+      onToast('err', error?.message || '删除分类失败。')
+    } finally {
+      setRowBusy('')
+    }
+  }
+
+  async function moveArchive(file, category) {
+    if (rowBusy) return
+    setRowBusy(file.id)
+    try {
+      await postJson('/api/move-session-archive', {
+        sessionId,
+        manifestRelativePath: file.manifestRelativePath,
+        savedRelative: file.savedRelative,
+        category: category || '',
+      })
+      setCategorizing('')
+      await refreshArchives()
+      onToast('ok', category ? `已移入分类：${category}` : '已移回未分类。')
+    } catch (error) {
+      onToast('err', error?.message || '移动分类失败。')
+    } finally {
+      setRowBusy('')
+    }
+  }
+
+  async function openPath(filePath) {
+    if (!active?.sessionId) return
+    try {
+      sidebarRightService?.openResource?.(makeFileAddress(active.sessionId, filePath))
+    } catch {
+      onToast('err', '无法在右侧栏打开这个文件。')
+    }
+  }
+
+  const pendingSorted = sortItems(pendingVisible, sort, false)
+  const archiveSorted = sortItems(archives.files, sort, true)
+  const archiveVisible = archiveSorted.filter(file => (
+    categoryFilter === '__all'
+      ? true
+      : categoryFilter === '__uncat'
+        ? !file.category
+        : file.category === categoryFilter
+  ))
+  const categoryCounts = new Map()
+  let uncategorized = 0
+  for (const file of archives.files) {
+    if (file.category) categoryCounts.set(file.category, (categoryCounts.get(file.category) || 0) + 1)
+    else uncategorized += 1
+  }
+  const activeCategory = categoryFilter !== '__all' && categoryFilter !== '__uncat'
+    && archives.categories.includes(categoryFilter)
+  const selectedCount = pendingVisible.filter(file => selected.has(file.path)).length
+  const canSaveCurrent = !pendingVisible.length && Boolean(active?.file)
+  const saveDisabled = saving || (selectedCount === 0 && !canSaveCurrent)
+  const saveLabel = selectedCount > 0
+    ? `保存选中 (${selectedCount})`
+    : (canSaveCurrent ? '保存当前文件' : '保存选中 (0)')
+
+  function archiveRow(file) {
+    const isRenaming = renaming?.id === file.id
+    const isCategorizing = categorizing === file.id
+    const isConfirm = confirmDelete === file.id
+    const busy = rowBusy === file.id
+    const categoryChoices = archives.categories.includes(file.category)
+      ? archives.categories
+      : [...archives.categories, ...(file.category ? [file.category] : [])]
+    const meta = [
+      file.originalPath || file.name,
+      file.category ? `分类：${file.category}` : '',
+      formatBytes(file.bytes),
+      formatTime(file.savedAtMs),
+      file.missing ? '副本缺失' : '',
+    ].filter(Boolean).join(' · ')
+    return h('div', { key: file.id, className: cx('odf-files-row', isConfirm && 'is-confirm') },
+      h('span', { className: 'odf-badge' }, (file.type || 'FILE').slice(0, 3).toUpperCase()),
+      isRenaming
+        ? h('input', {
+          className: 'odf-input', value: renaming.value, placeholder: file.name, autoFocus: true,
+          'aria-label': `归档显示名：${file.name}`, title: '只改归档显示名，不改磁盘文件名和原文件',
+          onChange: event => setRenaming(current => (current && current.id === file.id
+            ? { ...current, value: event.target.value }
+            : current)),
+          onKeyDown: (event) => {
+            if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); commitRename(file) }
+            else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setRenaming(null) }
+          },
+        })
+        : isCategorizing
+          ? h('select', {
+            className: 'odf-input', value: file.category || '', autoFocus: true,
+            'aria-label': `移动到分类：${file.display}`, title: '把归档副本移动到分类文件夹；原文件不动',
+            disabled: busy,
+            onChange: event => moveArchive(file, event.target.value),
+            onKeyDown: (event) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setCategorizing('') } },
+          },
+          h('option', { value: '' }, '未分类'),
+          categoryChoices.map(name => h('option', { key: name, value: name }, name)))
+          : h('div', { className: 'odf-filemain' },
+            h('span', {
+              className: 'odf-originalname', title: file.display,
+              'aria-label': `显示名 ${file.display}；原文件名 ${file.name}；长按显示原文件名`,
+              onPointerDown: event => beginNameHint(event, file),
+              onPointerMove: moveNameHint,
+              onPointerUp: clearNameHintTimer,
+              onPointerLeave: clearNameHintTimer,
+              onPointerCancel: clearNameHintTimer,
+              onContextMenu: event => event.preventDefault(),
+            }, file.display),
+            h('div', { className: 'odf-filemeta', title: meta }, meta)),
+      isRenaming
+        ? h('span', { className: 'odf-row-actions' },
+          h('button', {
+            type: 'button', className: 'odf-mini', title: '保存显示名（Enter）', 'aria-label': '保存显示名',
+            disabled: busy, onClick: () => commitRename(file),
+          }, h(FIcon, { name: 'check', size: 13 })),
+          h('button', {
+            type: 'button', className: 'odf-mini', title: '取消（Esc）', 'aria-label': '取消命名',
+            onClick: () => setRenaming(null),
+          }, h(FIcon, { name: 'close', size: 12 })))
+        : isCategorizing
+          ? h('span', { className: 'odf-row-actions' },
+            h('button', {
+              type: 'button', className: 'odf-mini', title: '取消选择分类', 'aria-label': '取消分类',
+              onClick: () => setCategorizing(''),
+            }, h(FIcon, { name: 'close', size: 12 })))
+          : isConfirm
+            ? h('span', { className: 'odf-row-actions' },
+              h('button', {
+                type: 'button', className: 'odf-mini odf-confirm', title: '确认删除归档副本；原文件不动',
+                disabled: busy, onClick: () => deleteArchive(file),
+              }, '确认删除'),
+              h('button', {
+                type: 'button', className: 'odf-mini', title: '取消删除', 'aria-label': '取消删除',
+                onClick: () => setConfirmDelete(''),
+              }, h(FIcon, { name: 'close', size: 12 })))
+            : h('span', { className: 'odf-row-actions' },
+              h('button', {
+                type: 'button', className: 'odf-mini', title: '在右侧栏打开原始文件', 'aria-label': '打开原始文件',
+                onClick: () => openPath(file.originalPath || file.name),
+              }, h(FIcon, { name: 'file', size: 13 })),
+              h('button', {
+                type: 'button', className: 'odf-mini', title: '移动到分类文件夹', 'aria-label': '移动到分类',
+                onClick: () => { setRenaming(null); setConfirmDelete(''); setCategorizing(file.id) },
+              }, h(FIcon, { name: 'files', size: 13 })),
+              h('button', {
+                type: 'button', className: 'odf-mini', title: '设置归档显示名（不改原文件）', 'aria-label': '命名归档文件',
+                onClick: () => startRename(file),
+              }, h(FIcon, { name: 'edit', size: 13 })),
+              h('button', {
+                type: 'button', className: 'odf-mini', title: '删除归档副本（不删原文件）', 'aria-label': '删除归档副本',
+                onClick: () => { setRenaming(null); setCategorizing(''); setConfirmDelete(file.id) },
+              }, h(FIcon, { name: 'trash', size: 13 })))
+    )
+  }
+
+  const panelNode = h(PanelFrame, {
+    title: '本对话文件',
+    subtitle: active?.name || '',
+    onClose,
+    style,
+    actions: h('button', {
+      type: 'button', className: 'odf-iconbtn', title: '刷新列表', 'aria-label': '刷新会话文件',
+      onClick: () => {
+        setConfirmDelete('')
+        setRenaming(null)
+        const controller = new AbortController()
+        setState(current => ({ ...current, loading: true, error: null }))
+        getJson('/api/session-files', { sessionId }, controller.signal)
+          .then(data => setState({ loading: false, files: data?.files || [], error: null, source: data?.source || 'none', cwd: data?.cwd || '' }))
+          .catch(error => setState({ loading: false, files: [], error: error?.message || '刷新失败。', source: 'none' }))
+        refreshArchives()
+      },
+    }, h(FIcon, { name: 'refresh', size: 15 })),
+  },
+  h('div', { className: 'odf-hint', style: { marginBottom: 8 } },
+    '保存这个会话生成/修改过的文件，到 office-desk-out/sessions/ 下留一份可查找的副本。'),
+  h('div', { className: 'odf-tabs', role: 'tablist' },
+    h('button', {
+      type: 'button', role: 'tab', 'aria-selected': tab === 'pending',
+      className: cx('odf-tab', tab === 'pending' && 'on'),
+      onClick: () => { setTab('pending'); setConfirmDelete(''); setConfirmCategoryDelete(false); setRenaming(null) },
+    }, `待保存 ${pendingVisible.length}`),
+    h('button', {
+      type: 'button', role: 'tab', 'aria-selected': tab === 'saved',
+      className: cx('odf-tab', tab === 'saved' && 'on'),
+      onClick: () => { setTab('saved'); setConfirmDelete(''); setConfirmCategoryDelete(false); setRenaming(null) },
+    }, `已归档 ${archives.files.length}`)),
+  h('div', { className: 'odf-files-sort' },
+    h('span', { className: 'odf-small' }, '排序'),
+    [['time', '时间'], ['name', '名称'], ['type', '类型']].map(([key, label]) => h('button', {
+      key, type: 'button', className: cx('odf-sortbtn', sort === key && 'on'),
+      'aria-pressed': sort === key,
+      title: key === 'time'
+        ? (tab === 'saved' ? '按归档时间，最新在前' : '按文件修改时间，最新在前')
+        : `按${label}排序`,
+      onClick: () => setSort(key),
+    }, label))),
+  tab === 'pending'
+    ? (state.loading
+      ? h('div', { className: 'odf-empty' }, h('span', { className: 'odf-spinner' }), h('span', null, '读取会话文件…'))
+      : state.error
+        ? h('div', { className: 'odf-err' }, state.error)
+        : h('div', null,
+          h('div', { className: 'odf-files-summary' },
+            h('span', null, `待保存 ${pendingVisible.length} 个文件`),
+            state.files.length ? h('span', null, `共 ${state.files.length} 个变更`): null,
+            pendingVisible.length ? h('span', null, `+${pendingVisible.reduce((n, f) => n + (f.added || 0), 0)} / -${pendingVisible.reduce((n, f) => n + (f.deleted || 0), 0)}`) : null),
+          state.source === 'session' ? h('div', { className: 'odf-hint', style: { marginBottom: 6 } },
+            '重启后 DSH 的变更摘要已失效，已从本次会话的文件工具记录恢复列表。') : null,
+          pendingVisible.length ? h('div', { className: 'odf-selectbar' },
+            h('span', { className: 'odf-grow', title: '按住任意文件行并拖动，可连续勾选或取消' }, '已选 ' + selectedCount + ' / ' + pendingVisible.length + ' · 按住拖动'),
+            h('button', { type: 'button', className: 'odf-selectbtn', onClick: selectAll }, '全选'),
+            h('button', { type: 'button', className: 'odf-selectbtn', onClick: invertSelected }, '反选'),
+            h('button', { type: 'button', className: 'odf-selectbtn', disabled: !selectedCount, onClick: () => setSelected(new Set()) }, '清空')) : null,
+          pendingVisible.length
+            ? h('div', { className: cx('odf-list', dragSelecting && 'selecting') }, pendingSorted.slice(0, 120).map(file => h('div', {
+              key: file.path, className: 'odf-files-row', 'data-odf-pending-path': file.path,
+              onPointerDown: event => beginSelectDrag(event, file),
+            },
+              h('button', {
+                type: 'button', role: 'checkbox', 'aria-checked': selected.has(file.path),
+                className: cx('odf-dragcheck', selected.has(file.path) && 'on'),
+                'aria-label': `选择归档：${file.display || file.path}`,
+                onClick: (event) => { if (event.detail === 0) toggleSelected(file.path) },
+              }, selected.has(file.path) ? h(FIcon, { name: 'check', size: 11 }) : null),
+              h('span', { className: 'odf-badge' }, String(file.path.split('.').pop() || 'FILE').slice(0, 3).toUpperCase()),
+              h('span', { className: 'odf-grow', title: file.path }, file.display || file.path),
+              h('span', { className: 'odf-small' }, file.origin === 'session'
+                ? '会话内写入'
+                : (file.missing ? '原文件缺失' : `+${file.added || 0}/-${file.deleted || 0}`)),
+              h('button', { type: 'button', className: 'odf-mini', title: '在右侧栏打开', 'aria-label': '在右侧栏打开', onClick: () => openPath(file.path) },
+                h(FIcon, { name: 'file', size: 13 })))))
+            : h('div', { className: 'odf-empty' }, state.files.length
+              ? '所有变更都已在归档中；修改原文件后会重新回到待保存。'
+              : '这个会话没有变更记录；可以直接保存当前右侧栏文件。')))
+    : (archives.loading
+      ? h('div', { className: 'odf-empty' }, h('span', { className: 'odf-spinner' }), h('span', null, '读取归档…'))
+      : archives.error
+        ? h('div', { className: 'odf-err' }, archives.error)
+        : h('div', null,
+          h('div', { className: 'odf-files-summary' },
+            h('span', null, `已归档 ${archives.files.length} 个文件`),
+            h('span', null, `${archives.archives} 个批次`)),
+          h('div', { className: 'odf-catbar', role: 'tablist', 'aria-label': '归档分类' },
+            h('button', {
+              type: 'button', className: cx('odf-catchip', categoryFilter === '__all' && 'on'),
+              onClick: () => { setCategoryFilter('__all'); setConfirmCategoryDelete(false) },
+            }, `全部 ${archives.files.length}`),
+            h('button', {
+              type: 'button', className: cx('odf-catchip', categoryFilter === '__uncat' && 'on'),
+              onClick: () => { setCategoryFilter('__uncat'); setConfirmCategoryDelete(false) },
+            }, `未分类 ${uncategorized}`),
+            archives.categories.map(name => h('button', {
+              key: name, type: 'button', className: cx('odf-catchip', categoryFilter === name && 'on'),
+              title: `分类文件夹：${name}`,
+              onClick: () => { setCategoryFilter(name); setConfirmCategoryDelete(false) },
+            }, `${name} ${categoryCounts.get(name) || 0}`)),
+            h('button', {
+              type: 'button', className: 'odf-catadd', title: '创建分类文件夹',
+              disabled: rowBusy === '__category',
+              onClick: () => { setCreatingCategory(true); setCategoryName(''); setConfirmCategoryDelete(false) },
+            }, '＋分类'),
+            activeCategory ? h('button', {
+              type: 'button', className: cx('odf-catdel', confirmCategoryDelete && 'confirm'),
+              title: '删除当前分类；分类里的归档副本会移回未分类，原文件不动',
+              'aria-label': `删除分类 ${categoryFilter}`, disabled: rowBusy === '__categorydelete',
+              onClick: deleteCategory,
+            }, confirmCategoryDelete ? '确认删除' : '删除分类') : null),
+          creatingCategory ? h('div', { className: 'odf-catnew' },
+            h('input', {
+              className: 'odf-input', value: categoryName, autoFocus: true,
+              placeholder: '新分类名称', 'aria-label': '新分类名称',
+              onChange: event => setCategoryName(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); createCategory() }
+                else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setCreatingCategory(false) }
+              },
+            }),
+            h('button', {
+              type: 'button', className: 'odf-mini', title: '创建分类（Enter）', 'aria-label': '创建分类',
+              disabled: !categoryName.trim() || rowBusy === '__category', onClick: createCategory,
+            }, h(FIcon, { name: 'check', size: 13 })),
+            h('button', {
+              type: 'button', className: 'odf-mini', title: '取消', 'aria-label': '取消创建分类',
+              onClick: () => { setCreatingCategory(false); setCategoryName('') },
+            }, h(FIcon, { name: 'close', size: 12 }))) : null,
+          h('div', { className: 'odf-hint', style: { marginBottom: 6 } },
+            '分类文件夹建在归档目录 categories/ 下；移动、命名、删除只作用于归档副本。显示名只写 manifest，不改原文件。'),
+          archiveVisible.length
+            ? h('div', { className: 'odf-list', style: { maxHeight: 190, overflow: 'auto' } }, archiveVisible.slice(0, 200).map(archiveRow))
+            : h('div', { className: 'odf-empty' }, archives.files.length
+              ? '这个分类里还没有文件；用行内的文件夹按钮把归档副本移进来。'
+              : '还没有归档文件；保存一次后会出现在这里。'))),
+  h('div', { className: 'odf-foot' },
+    saved ? h('span', { className: 'odf-hint', style: { marginRight: 'auto' } }, `已保存：${saved.relativeDirectory}`) : null,
+    h('button', {
+      type: 'button', className: 'odf-primary', disabled: saveDisabled,
+      onClick: saveAll,
+    }, saving ? '保存中…' : saveLabel)))
+  return h(React.Fragment, null, panelNode, nameHint ? h('div', {
+    className: 'odf-originaltip', role: 'tooltip',
+    style: {
+      left: `${clamp(nameHint.x, 8, Math.max(8, window.innerWidth - 280))}px`,
+      top: `${clamp(nameHint.y + 14, 8, Math.max(8, window.innerHeight - 80))}px`,
+    },
+  },
+  h('div', { className: 'odf-originaltip-title' }, '原文件名'),
+  h('div', { className: 'odf-originaltip-name' }, nameHint.name),
+  nameHint.source && nameHint.source !== nameHint.name
+    ? h('div', { className: 'odf-originaltip-src' }, `原文件：${nameHint.source}`)
+    : null) : null)
+}
+
+
 function FloatingRoot({ service }) {
   const active = useActiveFile(service)
   let mountedSession = ''
@@ -1739,6 +3058,11 @@ function FloatingRoot({ service }) {
   const [searchSeed, setSearchSeed] = useState('')
   const [dictState, setDictState] = useState(null)
   const dictReqRef = useRef(null)
+  const dictCacheRef = useRef(new Map())
+  const [capture, setCapture] = useState(null)
+  const captureReqRef = useRef(null)
+  const [capturing, setCapturing] = useState(false)
+  const [askDraft, setAskDraft] = useState(null)
   const [pos, setPos] = useState(initialRef.current.position)
   const [moved, setMoved] = useState(initialRef.current.saved)
   const [dragging, setDragging] = useState(false)
@@ -1803,19 +3127,38 @@ function FloatingRoot({ service }) {
   }, [active?.expanded])
 
   useEffect(() => {
-    if (!active?.tabId) return undefined
-    const read = () => refreshZoom()
+    if (!active?.tabId || (!open && !panel)) return undefined
+    const read = () => {
+      if (document.visibilityState === 'hidden') return
+      refreshZoom()
+    }
     read()
-    const timer = window.setInterval(read, 900)
+    const timer = window.setInterval(read, 1200)
     return () => window.clearInterval(timer)
-  }, [active?.tabId, active?.contentId, refreshZoom])
+  }, [active?.tabId, active?.contentId, open, panel, refreshZoom])
+
+  useEffect(() => {
+    const onKey = (event) => {
+      if (!event.altKey || !event.shiftKey || String(event.key).toLowerCase() !== 'v') return
+      const target = event.target
+      if (target && target.closest && target.closest(ODF_EDITABLE)) return
+      event.preventDefault()
+      openClipboardPanel()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  useEffect(() => () => {
+    try { captureReqRef.current?.abort() } catch { /* ignore */ }
+  }, [])
 
   useEffect(() => {
     if (!panel) return undefined
     const onDown = (event) => {
       if (event.button === 2) return
       const target = event.target
-      if (target && target.closest && target.closest('.odf-column, .odf-orb, .odf-panel, .odf-ctx, .odf-dict, .odf-busy, .odf-toasts, .odf-pill')) return
+      if (target && target.closest && target.closest('.odf-column, .odf-orb, .odf-panel, .odf-ctx, .odf-dict, .odf-busy, .odf-toasts, .odf-pill, .odf-pillgroup')) return
       setPanel(null)
       setTextResult(null)
       clearSelection()
@@ -1829,17 +3172,18 @@ function FloatingRoot({ service }) {
       setContextMenu(null)
       const target = event.target
       if (!target || !target.closest) return
-      if (target.closest('input, textarea, select, [contenteditable="true"]')) return
-      if (!target.closest('[data-rightbar-col], [data-sidebar-right-session], [data-sidebar-right-tab], .odf-panel')) return
+      if (target.closest(ODF_EDITABLE)) return
+      if (!target.closest(ODF_SELECTION_HOST)) return
       const selection = window.getSelection()
       if (!selection || selection.isCollapsed) return
       const text = selection.toString().trim()
-      if (!text || text.length > 4000) return
+      if (!text || text.length > ODF_INPUT_MAX) return
       const node = selection.anchorNode
       const element = node && (node.nodeType === 1 ? node : node.parentElement)
-      if (!element || !element.closest('[data-textpreview-content], [data-document-zoom-frame], .odf-panel')) return
+      if (!element || element.closest(ODF_EDITABLE)) return
+      if (!element.closest(ODF_SELECTION_HOST)) return
       event.preventDefault()
-      setContextMenu({ x: event.clientX, y: event.clientY, text: text.slice(0, 4000) })
+      setContextMenu({ x: event.clientX, y: event.clientY, text: text.slice(0, ODF_INPUT_MAX) })
     }
     document.addEventListener('contextmenu', onContext, true)
     return () => document.removeEventListener('contextmenu', onContext, true)
@@ -1870,7 +3214,7 @@ function FloatingRoot({ service }) {
     if (!dictState) return undefined
     const onDown = (event) => {
       const target = event.target
-      if (target && target.closest && target.closest('.odf-dict, .odf-pill, .odf-ctx')) return
+      if (target && target.closest && target.closest('.odf-dict, .odf-pill, .odf-pillgroup, .odf-ctx')) return
       closeDictionary()
     }
     const onKey = (event) => { if (event.key === 'Escape') closeDictionary() }
@@ -1892,6 +3236,8 @@ function FloatingRoot({ service }) {
   useEffect(() => {
     const onKey = (event) => {
       if (event.key !== 'Escape') return
+      if (askDraft) { setAskDraft(null); return }
+      if (capture) { closeCapture(); return }
       if (dictState) { closeDictionary(); return }
       if (contextMenu) { setContextMenu(null); return }
       const inLayer = Boolean(event.target && event.target.closest && event.target.closest('.odf-layer'))
@@ -1907,7 +3253,7 @@ function FloatingRoot({ service }) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [panel, open, contextMenu, dictState])
+  }, [panel, open, contextMenu, dictState, capture, askDraft])
 
   useEffect(() => {
     if (!dragging) return undefined
@@ -1994,6 +3340,11 @@ function FloatingRoot({ service }) {
     const text = String(word || '').trim().slice(0, 80)
     if (!text) return
     try { dictReqRef.current?.abort() } catch { /* ignore */ }
+    const cached = dictCacheRef.current.get(text.toLowerCase())
+    if (cached) {
+      setDictState({ word: text, x: Number(x) || 0, y: Number(y) || 0, loading: false, data: cached, error: null })
+      return
+    }
     const controller = new AbortController()
     dictReqRef.current = controller
     setDictState({
@@ -2002,6 +3353,9 @@ function FloatingRoot({ service }) {
     getJson('/api/dict', { word: text }, controller.signal)
       .then((data) => {
         if (controller.signal.aborted) return
+        const cache = dictCacheRef.current
+        cache.set(text.toLowerCase(), data)
+        while (cache.size > 30) cache.delete(cache.keys().next().value)
         setDictState(current => (current && current.word === text
           ? { ...current, loading: false, data, error: null }
           : current))
@@ -2013,6 +3367,70 @@ function FloatingRoot({ service }) {
           : current))
       })
       .finally(() => { if (dictReqRef.current === controller) dictReqRef.current = null })
+  }
+
+  function openAskDraft({ text = '', image = null, imageUrl = '', fileName = '' } = {}) {
+    const nextText = String(text || '').slice(0, ODF_INPUT_MAX)
+    const hasImage = Boolean(image)
+    if (!nextText && !hasImage) { toast('warn', '请先选中文字或截取一块区域。'); return }
+    setContextMenu(null)
+    setCapture(null)
+    setPanel(null)
+    closeDictionary()
+    setAskDraft({
+      id: uid('odf-ask'),
+      text: nextText,
+      image: image || null,
+      imageUrl: imageUrl || '',
+      fileName: fileName || active?.name || '',
+      question: hasImage ? ODF_ASK_IMAGE_DEFAULT : ODF_ASK_TEXT_DEFAULT,
+    })
+  }
+
+  function openClipboardPanel() {
+    setContextMenu(null)
+    setOpen(true)
+    setPanel(current => (current === 'clipboard' ? null : 'clipboard'))
+  }
+
+  async function startCapture() {
+    if (capturing) return
+    setCapturing(true)
+    setPanel(null)
+    setContextMenu(null)
+    closeDictionary()
+    const controller = new AbortController()
+    captureReqRef.current = controller
+    try {
+      await odfDelay(140)
+      const info = await postJson('/api/capture', {}, controller.signal)
+      if (!controller.signal.aborted) setCapture(info)
+    } catch (error) {
+      if (error?.name !== 'AbortError') toast('err', error?.message || '截屏失败。')
+    } finally {
+      if (captureReqRef.current === controller) captureReqRef.current = null
+      setCapturing(false)
+    }
+  }
+
+  function closeCapture() {
+    try { captureReqRef.current?.abort() } catch { /* ignore */ }
+    captureReqRef.current = null
+    setCapture(null)
+    setCapturing(false)
+  }
+
+  function askCapture(dataUrl) {
+    if (!dataUrl) return
+    const comma = dataUrl.indexOf(',')
+    const header = comma >= 0 ? dataUrl.slice(0, comma) : ''
+    const data = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl
+    const mediaType = /image\/png/i.test(header) ? 'image/png' : 'image/jpeg'
+    setCapture(null)
+    openAskDraft({
+      image: { mediaType, data, name: mediaType === 'image/png' ? 'selection.png' : 'selection.jpg' },
+      imageUrl: dataUrl,
+    })
   }
 
   function moveBy(dx, dy) {
@@ -2196,7 +3614,7 @@ function FloatingRoot({ service }) {
   const contextStyle = contextMenu
     ? {
       left: clamp(contextMenu.x, 8, Math.max(8, size.w - 196)),
-      top: clamp(contextMenu.y, 8, Math.max(8, size.h - 116)),
+      top: clamp(contextMenu.y, 8, Math.max(8, size.h - 190)),
     }
     : undefined
   const dictWidth = 330
@@ -2232,9 +3650,11 @@ function FloatingRoot({ service }) {
     panelNode = h(PagesPanel, { active, style: panelStyle, onClose: () => setPanel(null), onToast: toast })
   } else if (panel === 'merge') {
     panelNode = h(MergePanel, { active, style: panelStyle, onClose: () => setPanel(null), onToast: toast })
+  } else if (panel === 'files') {
+    panelNode = h(SessionFilesPanel, { active, style: panelStyle, onClose: () => setPanel(null), onToast: toast })
   }
 
-  const layer = h('div', { className: cx('odf-layer', pos.x < 280 && 'tip-right') },
+  const layer = h('div', { className: cx('odf-layer', pos.x < 280 && 'tip-right', capturing && 'odf-capturing') },
     h('div', {
       ref: columnRef,
       className: cx('odf-column', open && 'open', direction === 'down' && 'down', columnSpace < 370 && 'compact'),
@@ -2285,10 +3705,19 @@ function FloatingRoot({ service }) {
     }),
     h('div', { className: 'odf-sep' }),
     h(ToolButton, {
-      icon: 'tools', label: 'Office 工具', accent: 'tools', index: 5,
+      icon: 'capture', label: '截图提问', accent: 'capture', index: 5,
+      onClick: startCapture,
+    }),
+    h(ToolButton, {
+      icon: 'tools', label: 'Office 工具', accent: 'tools', index: 6,
       disabled: !enabled, disabledTip: disabledReason,
       active: panel === 'tools' || panel === 'pages' || panel === 'merge' || panel === 'text',
       onClick: () => setPanel(current => (current === 'tools' ? null : 'tools')),
+    }),
+    h(ToolButton, {
+      icon: 'files', label: '本对话文件', accent: 'files', index: 7,
+      active: panel === 'files',
+      onClick: () => setPanel(current => (current === 'files' ? null : 'files')),
     })),
     h('button', {
       ref: orbRef,
@@ -2321,11 +3750,21 @@ function FloatingRoot({ service }) {
         setContextMenu(null)
         if (text) copyText(text).then(ok => toast(ok ? 'ok' : 'err', ok ? '已复制。' : '复制失败。'))
       },
-      onFind: () => {
+      onClipboard: () => {
+        const text = contextMenu?.text
+        setContextMenu(null)
+        if (text) { recordClip(text); toast('ok', '已存入超级剪贴板。') }
+      },
+      onAsk: () => {
+        const text = contextMenu?.text
+        setContextMenu(null)
+        if (text) openAskDraft({ text })
+      },
+      onFind: active?.file ? () => {
         const text = contextMenu?.text || ''
         setContextMenu(null)
         openSearch(text)
-      },
+      } : null,
     }),
     h(DictionaryPopover, {
       state: dictState,
@@ -2343,13 +3782,30 @@ function FloatingRoot({ service }) {
         onClick: () => busy.controller.abort(),
       }, h(FIcon, { name: 'close', size: 13 }))) : null,
     h(ToastStack, { items: toasts, onDismiss: id => setToasts(current => current.filter(item => item.id !== id)) }),
-    h(SelectionPill, { onLookup: showDictionary }))
+    h(SelectionPill, { onLookup: showDictionary, onAsk: (text) => openAskDraft({ text }) }),
+    capture ? h(CaptureOverlay, { capture, onCancel: closeCapture, onAsk: askCapture, onToast: toast }) : null,
+    askDraft ? h(AskDialog, {
+      key: askDraft.id, draft: askDraft, sessionId: active?.sessionId || mountedSession,
+      onClose: () => setAskDraft(null), onToast: toast,
+    }) : null)
   return ReactDOM.createPortal(layer, document.body)
 }
 
 // ---------------------------------------------------------------------------
 // Global conveniences: clipboard capture and dictionary on selected text.
 // ---------------------------------------------------------------------------
+
+function recordClip(text) {
+  const value = String(text || '').replace(/\s+$/g, '')
+  if (!value.trim()) return
+  const now = Date.now()
+  if (recordClip.lastText === value && now - recordClip.lastAt < 150) return
+  recordClip.lastText = value
+  recordClip.lastAt = now
+  addClip(value)
+}
+recordClip.lastText = ''
+recordClip.lastAt = 0
 
 function installClipboardCapture() {
   if (typeof document === 'undefined') return () => {}
@@ -2366,13 +3822,39 @@ function installClipboardCapture() {
       const selection = window.getSelection()
       text = selection ? selection.toString() : ''
     }
-    if (text && text.trim()) addClip(text)
+    if (text && text.trim()) recordClip(text)
   }
   document.addEventListener('copy', onCopy, true)
   document.addEventListener('cut', onCopy, true)
   return () => {
     document.removeEventListener('copy', onCopy, true)
     document.removeEventListener('cut', onCopy, true)
+  }
+}
+
+function installClipboardWriteCapture() {
+  if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+    return () => {}
+  }
+  const clipboard = navigator.clipboard
+  if (clipboard.__odfPatchedWriteText) return () => {}
+  const original = clipboard.writeText.bind(clipboard)
+  const patched = async function writeText(text) {
+    const result = await original(text)
+    if (!prefs.clipboardPaused) recordClip(String(text || ''))
+    return result
+  }
+  try {
+    Object.defineProperty(clipboard, '__odfPatchedWriteText', { value: patched, configurable: true })
+    Object.defineProperty(clipboard, 'writeText', { value: patched, configurable: true, writable: true })
+  } catch {
+    return () => {}
+  }
+  return () => {
+    try {
+      if (clipboard.writeText === patched) clipboard.writeText = original
+      delete clipboard.__odfPatchedWriteText
+    } catch { /* ignore */ }
   }
 }
 
@@ -2383,11 +3865,11 @@ function installSelectionWatcher() {
     const selection = window.getSelection()
     if (!selection || selection.isCollapsed) { hideSelection(); return }
     const text = selection.toString().trim()
-    if (!text || text.length > 200) { hideSelection(); return }
+    if (!text || text.length > ODF_INPUT_MAX) { hideSelection(); return }
     const node = selection.anchorNode
     const element = node && (node.nodeType === 1 ? node : node.parentElement)
-    if (!element) { hideSelection(); return }
-    const host = element.closest('[data-rightbar-col], [data-sidebar-right-session], [data-sidebar-right-tab], .odf-layer, .odf-panel, .odf-pill')
+    if (!element || element.closest(ODF_EDITABLE)) { hideSelection(); return }
+    const host = element.closest(ODF_SELECTION_HOST)
     if (!host) { hideSelection(); return }
     let rect
     try { rect = selection.getRangeAt(0).getBoundingClientRect() } catch { hideSelection(); return }
@@ -2395,7 +3877,7 @@ function installSelectionWatcher() {
     setSelection({
       visible: true,
       text,
-      x: clamp(rect.right, 8, Math.max(8, window.innerWidth - 88)),
+      x: clamp(rect.right, 8, Math.max(8, window.innerWidth - 180)),
       y: clamp(rect.bottom + 6, 8, Math.max(8, window.innerHeight - 42)),
       anchorX: clamp(rect.left, 8, Math.max(8, window.innerWidth - 88)),
       anchorY: clamp(rect.bottom, 8, Math.max(8, window.innerHeight - 20)),
@@ -2411,7 +3893,7 @@ function installSelectionWatcher() {
     if (event.key === 'Shift' || event.key.startsWith('Arrow') || event.key === 'Control') schedule()
   }
   const onDown = (event) => {
-    if (event.target && event.target.closest && event.target.closest('.odf-pill')) return
+    if (event.target && event.target.closest && event.target.closest('.odf-pill, .odf-pillgroup')) return
     hideSelection()
   }
   const onScroll = () => hideSelection()
@@ -2452,6 +3934,7 @@ function apply(ctx) {
   if (typeof document !== 'undefined') {
     installFloatingStyles(document)
     ctx.effect(() => installClipboardCapture(), 'office-desk: clipboard capture')
+    ctx.effect(() => installClipboardWriteCapture(), 'office-desk: clipboard writeText capture')
     ctx.effect(() => installSelectionWatcher(), 'office-desk: selection pill')
   }
 
@@ -2471,11 +3954,8 @@ exports.inject = ['slots']
 exports.apply = apply
 exports.__odfInternals = {
   SearchPanel, ClipboardPanel, ToolsPanel, TextPanel, PagesPanel, MergePanel, PanelFrame, TextContextMenu, DictionaryPopover,
+  CaptureOverlay, SessionFilesPanel, AskDialog,
 }
-
-
-
-
 
     return module.exports;
   }
